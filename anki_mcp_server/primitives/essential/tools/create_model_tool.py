@@ -1,5 +1,4 @@
 from typing import Annotated, Any, Optional
-import re
 
 from pydantic import Field
 
@@ -11,7 +10,7 @@ from ....schema_state import FULL_SYNC_FLAG_DOC, attach_full_sync_flag
 @Tool(
     "create_model",
     "Create a new note type (model) in Anki with custom fields, card templates, and styling. Useful for creating specialized models like RTL (Right-to-Left) language models for Hebrew, Arabic, etc. Each model defines the structure of notes and how cards are generated from them. "
-    "Returns model_id, fields list, template_count, and any template warnings.\n\n"
+    "Returns model_id, fields list, and template_count.\n\n"
     + FULL_SYNC_FLAG_DOC
     + " Creating a note type does not itself modify the schema, so this is "
       "typically false unless the collection was already dirty.",
@@ -56,32 +55,6 @@ def create_model(
             raise HandlerError(f"Template {i} ('{template.get('Name', 'unnamed')}') missing required 'Front' field")
         if "Back" not in template or not template["Back"]:
             raise HandlerError(f"Template {i} ('{template.get('Name', 'unnamed')}') missing required 'Back' field")
-
-    # Validate field references in templates (warning only)
-    warnings: list[str] = []
-    field_set = set(in_order_fields)
-
-    special_fields = {
-        "FrontSide", "Tags", "Type", "Deck", "Subdeck", "Card",
-        "CardFlag", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"
-    }
-
-    for template in card_templates:
-        template_content = f"{template['Front']} {template['Back']}"
-        field_refs = re.findall(r'\{\{([^}]+)\}\}', template_content)
-
-        for ref in field_refs:
-            field_name = ref.strip()
-            if (field_name in special_fields or
-                field_name.startswith("cloze:") or
-                field_name.startswith("c")):
-                continue
-
-            if field_name not in field_set:
-                warnings.append(
-                    f'Template "{template["Name"]}" references field "{{{{{field_name}}}}}" '
-                    f'which is not in in_order_fields'
-                )
 
     mm = col.models
 
@@ -141,10 +114,6 @@ def create_model(
             f'{len(in_order_fields)} fields and {len(card_templates)} template(s)'
         ),
     }
-
-    if warnings:
-        response["warnings"] = warnings
-        response["message"] += ". Note: Some warnings were detected (see warnings field)."
 
     # Read the collection's ACTUAL post-write state -- never hardcoded. Adding a
     # notetype does not set the flag, but an earlier operation may already have.
