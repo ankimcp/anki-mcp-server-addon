@@ -679,8 +679,9 @@ class TestTeardownHookGuard:
         # keeps arriving, so no socket timeout fires); the server only stops
         # when the fixture shuts it down, which also frees a stuck worker if
         # this test fails. From CPython 3.13.15 and 3.14.7 on, http.client
-        # itself gives up after _MAXINTERIMRESPONSES (100) 100 Continue
-        # responses, so there the 100 Continue case would pass without the hook.
+        # itself raises after _MAXINTERIMRESPONSES (100) 100 Continue
+        # responses, long before the deadline, so there the 100 Continue case
+        # would fail whatever the hook does.
         if route is endless_continue and _INTERIM_RESPONSE_CAP is not None:
             pytest.skip(
                 f"this Python's http.client gives up by itself after {_INTERIM_RESPONSE_CAP} "

@@ -187,6 +187,7 @@ jobs:
       # installed, so pip can add packages but never move one of aqt's; the
       # check below fails the job if anything moved anyway.
       - name: Install the unit-test runner without touching aqt's pins
+        id: media_test_setup
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -214,6 +215,7 @@ jobs:
       # their requests-based stand-in. pytest exits non-zero (5) when it
       # collects no tests, so an empty run fails the step too.
       - name: Media download unit tests (teardown-hook guard) on the latest aqt
+        id: media_tests
         if: runner.os == 'Linux'
         shell: bash
         env:
@@ -226,12 +228,16 @@ jobs:
             tests/unit/test_tool_prefetch.py
 
       - name: Open issue on failure
-        # Only fire on a real failure of the import check, and only from the
-        # scheduled run or a dispatch on the default branch — never from feature
-        # branch dispatches (which would spam issues during development).
+        # Only fire on a real failure of the import check or the media download
+        # tests (including their setup, without which they never run), and only
+        # from the scheduled run or a dispatch on the default branch — never
+        # from feature branch dispatches (which would spam issues during
+        # development).
         if: >-
           failure() &&
-          steps.import_check.outcome == 'failure' &&
+          (steps.import_check.outcome == 'failure' ||
+           steps.media_test_setup.outcome == 'failure' ||
+           steps.media_tests.outcome == 'failure') &&
           (github.event_name == 'schedule' ||
            github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
         shell: bash
@@ -242,8 +248,22 @@ jobs:
           MATRIX_OS: ${{ matrix.os }}
           AQT_RESOLVED: ${{ env.AQT_RESOLVED }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          IMPORT_CHECK_OUTCOME: ${{ steps.import_check.outcome }}
+          MEDIA_TEST_SETUP_OUTCOME: ${{ steps.media_test_setup.outcome }}
         run: |
-          TITLE="Anki compat: import chain broke under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
+          if [ "$IMPORT_CHECK_OUTCOME" = "failure" ]; then
+            TITLE="Anki compat: import chain broke under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
+            DETAIL="The \`mcp -> jsonschema -> referencing -> rpds\` import chain failed to load under this aqt release."
+            HINT="This may be an upstream host-side change (cf. the aqt 26.5b2 lazy-import regression, issue #54)."
+          elif [ "$MEDIA_TEST_SETUP_OUTCOME" = "failure" ]; then
+            TITLE="Anki compat: media download unit tests could not run (setup failed) under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
+            DETAIL="Installing the unit-test runner under this aqt release's pins failed, so the media download unit tests did not run."
+            HINT=""
+          else
+            TITLE="Anki compat: media download unit tests failed under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
+            DETAIL="The media download unit tests failed under this aqt release."
+            HINT="If TestTeardownHookGuard is red, the requests/urllib3 internals the URL download teardown relies on changed (see \"Media Security Boundary\" in CLAUDE.md)."
+          fi
           BODY=$(printf '%s\n' \
             "The scheduled Anki compatibility canary failed." \
             "" \
@@ -251,9 +271,8 @@ jobs:
             "- **Platform**: \`${MATRIX_OS}\`" \
             "- **Run**: ${RUN_URL}" \
             "" \
-            "The \`mcp -> jsonschema -> referencing -> rpds\` import chain failed to load" \
-            "under this aqt release. This may be an upstream host-side change (cf. the" \
-            "aqt 26.5b2 lazy-import regression, issue #54). See the run logs for details.")
+            "${DETAIL}" \
+            "${HINT:+$HINT }See the run logs for details.")
           gh issue create \
             --title "$TITLE" \
             --body "$BODY" \
