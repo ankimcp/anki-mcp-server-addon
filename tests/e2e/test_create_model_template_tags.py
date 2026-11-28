@@ -2,9 +2,10 @@
 
 create_model leaves template validation to Anki: adding a note type parses
 every template and refuses one that references a field the note type does not
-have, counting fields used only in a conditional. Valid tags (conditionals,
-filters, special fields) must therefore succeed with no ``warnings`` key, and
-an unknown field must fail without leaving a note type behind.
+have (counting fields used only in a conditional) or whose front references no
+field. Valid tags (conditionals, filters, special fields) must therefore
+succeed with no ``warnings`` key; a refused template must fail with a readable
+hint and without leaving a note type behind.
 
 Note types cannot be deleted through the MCP surface, so every model here is
 uniquely named and simply left in the container.
@@ -21,8 +22,20 @@ def _model_names() -> list[str]:
     return result["modelNames"]
 
 
+def _error_text(result: dict) -> str:
+    return " ".join(part.get("text", "") for part in result.get("content", []))
+
+
+def _assert_clean_template_error(result: dict) -> None:
+    assert result.get("isError") is True, f"expected an error: {result}"
+    text = _error_text(result)
+    assert "must be in in_order_fields" in text, text
+    assert "<br>" not in text, text
+    assert "\N{FIRST STRONG ISOLATE}" not in text and "\N{POP DIRECTIONAL ISOLATE}" not in text, text
+
+
 class TestCreateModelTemplateTags:
-    """Valid template tags succeed; unknown field references are refused."""
+    """Valid tags succeed; unknown fields and a fieldless front are refused with a readable hint."""
 
     def test_conditional_filter_and_special_tags_succeed_without_warnings(self):
         model_name = f"TemplateTags{unique_id()}"
@@ -71,6 +84,7 @@ class TestCreateModelTemplateTags:
 
         assert result.get("isError") is True, f"expected an error: {result}"
         assert "Nope" in str(result), result
+        _assert_clean_template_error(result)
         assert model_name not in _model_names()
 
     def test_unknown_field_in_conditional_only_is_refused(self):
@@ -92,4 +106,22 @@ class TestCreateModelTemplateTags:
 
         assert result.get("isError") is True, f"expected an error: {result}"
         assert "Nope" in str(result), result
+        _assert_clean_template_error(result)
+        assert model_name not in _model_names()
+
+    def test_front_without_field_reference_is_refused(self):
+        model_name = f"TemplateNoFrontField{unique_id()}"
+        result = call_tool("create_model", {
+            "model_name": model_name,
+            "in_order_fields": ["Front", "Back"],
+            "card_templates": [
+                {
+                    "Name": "Card 1",
+                    "Front": "plain text, no field",
+                    "Back": "{{Front}}<hr id=answer>{{Back}}",
+                },
+            ],
+        })
+
+        _assert_clean_template_error(result)
         assert model_name not in _model_names()

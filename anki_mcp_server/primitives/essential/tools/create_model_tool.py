@@ -1,3 +1,4 @@
+import re
 from typing import Annotated, Any, Optional
 
 from pydantic import Field
@@ -5,6 +6,29 @@ from pydantic import Field
 from ....tool_decorator import Tool
 from ....handler_wrappers import HandlerError, get_col
 from ....schema_state import FULL_SYNC_FLAG_DOC, attach_full_sync_flag
+
+# Covers every reason rslib's check_templates refuses a new note type: unknown
+# field, unbalanced conditional (parse error), front with no field, duplicate
+# front, and a cloze note type without a cloze filter.
+_TEMPLATE_REJECTED_HINT = (
+    "Nothing was created. Every field named in {{Field}}, {{filter:Field}}, "
+    "{{#Field}} or {{^Field}} must be in in_order_fields or be a special field "
+    "such as FrontSide or Tags. Each {{#Field}}/{{^Field}} needs a matching "
+    "{{/Field}} in nesting order; a message that points to the preview means "
+    "one is unbalanced. Each Front must reference a field or special field and "
+    "differ from the other Fronts. A cloze note type needs {{cloze:Field}} on "
+    "both sides of its first template."
+)
+
+_BR_TAG = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_BIDI_ISOLATES = str.maketrans(
+    "", "", "\N{FIRST STRONG ISOLATE}\N{POP DIRECTIONAL ISOLATE}"
+)
+
+
+def _clean_anki_message(message: str) -> str:
+    """Drop the <br> and Unicode isolate marks Anki's localized errors carry."""
+    return _BR_TAG.sub(" ", message).translate(_BIDI_ISOLATES).strip()
 
 
 @Tool(
@@ -25,6 +49,8 @@ def create_model(
     css: Annotated[Optional[str], Field(description="Stylesheet applied to cards of this model")] = None,
     is_cloze: Annotated[bool, Field(description="Whether this is a cloze-deletion note type")] = False,
 ) -> dict[str, Any]:
+    from anki.errors import CardTypeError
+
     col = get_col()
 
     if not model_name or not model_name.strip():
@@ -95,10 +121,18 @@ def create_model(
     # Adding a NEW notetype is not a schema change, so it never forces a one-way
     # full sync (unlike adding/removing/reordering fields or templates on an
     # EXISTING notetype -- see model_field_add). rslib's add_notetype_inner never
-    # calls set_schema_modified. No warning belongs in the response.
+    # calls set_schema_modified. No full-sync warning belongs in the response.
     # add() persists the notetype and backfills the assigned id in place; a
     # trailing save() would only issue a second, identical write.
-    mm.add(model)
+    try:
+        mm.add(model)
+    except CardTypeError as exc:
+        raise HandlerError(
+            f"Anki rejected the card templates: {_clean_anki_message(str(exc))}",
+            hint=_TEMPLATE_REJECTED_HINT,
+            code="validation_error",
+            model_name=model_name,
+        ) from exc
 
     model_id = model.get("id")
 
