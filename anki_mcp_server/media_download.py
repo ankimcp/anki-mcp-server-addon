@@ -34,13 +34,23 @@ around it:
   tries each address the host resolves to in turn, each bounded by the socket
   timeout, so a host with N unreachable addresses can hold its worker for N
   socket timeouts. Teardown relies on urllib3 internals; where they are not
-  as expected it is skipped (one warning per process) and abandoned workers
-  end at their socket timeout and deadline checks instead.
+  as expected it is skipped (one warning per process, see below) and
+  abandoned workers end at their socket timeout and deadline checks instead.
 - At most ``MAX_CONCURRENT_DOWNLOADS`` workers exist at once, abandoned ones
   that have not exited yet included; a download beyond that is refused.
-- Logs never carry a query string, fragment or credentials: URLs are logged
-  as ``scheme://host[:port]/path`` and library exceptions by type only, since
-  their text embeds the full URL.
+- Logs never carry a query string, fragment or credentials: http(s) URLs are
+  logged as ``scheme://host[:port]/path`` with every non-printable character
+  escaped; a non-http(s) URL, or one whose authority cannot be read
+  unambiguously, as a placeholder naming no host. Library exceptions are
+  logged by type only, since their text embeds the full URL, and no raised
+  error keeps one (or anything else holding URL text) as its cause or
+  context.
+- Teardown setup that cannot complete (missing internals, a class that cannot
+  be subclassed, an object that refuses the assignment) gets the same
+  one-time warning. At download start every swap made so far is undone and
+  that download runs without teardown. For a proxy manager requests creates
+  later, only that manager is left untracked: connections through it are not
+  torn down, while direct connections stay tracked.
 
 Compressed responses are refused: requests asks for ``identity``, and the body
 is read raw, so the size cap counts exactly the bytes that will be stored and a
@@ -67,7 +77,7 @@ from typing import Any, Callable, Optional, Protocol
 
 from .config import Config
 from .handler_wrappers import HandlerError
-from .media_validators import MediaUrlSchemeError
+from .media_validators import MediaUrlBlockedError, MediaUrlSchemeError
 from .tunnel.proxy import mask_url_credentials
 
 logger = logging.getLogger(__name__)
@@ -221,6 +231,18 @@ class MediaUrlMalformedError(HandlerError):
         )
 
 
+class MediaUrlNotHttpError(MediaUrlSchemeError):
+    """A scheme error whose scheme is not quoted (see ``_scheme_error``)."""
+
+    def __init__(self) -> None:
+        HandlerError.__init__(
+            self,
+            "URL is not an http(s) URL",
+            hint="Only http and https URLs are supported.",
+            code="validation_error",
+        )
+
+
 class MediaRedirectMalformedError(MediaDownloadError):
     def __init__(self, url: str) -> None:
         super().__init__(
@@ -353,9 +375,9 @@ class WarnOnce:
 # Process-wide: the internals do not change between downloads, so one warning
 # says it all. Tests inject their own instance.
 _TEARDOWN_UNAVAILABLE = WarnOnce(
-    "Media download teardown unavailable (HTTP library internals differ: "
-    "missing %s); abandoned downloads end at their socket timeout and "
-    "deadline checks instead"
+    "Media download teardown unavailable (HTTP library internals differ: %s); "
+    "abandoned downloads end at their socket timeout and deadline checks "
+    "instead"
 )
 
 
@@ -384,13 +406,16 @@ def _track_connections(
     managers and on proxy managers created later. Only this client instance
     is touched; urllib3's shared class table is never mutated.
 
-    Teardown is best effort, not a security control: when the expected
-    internals are not there, nothing is swapped, ``on_unavailable`` gets a
-    description of what is missing, and the download goes on without it.
+    Teardown is best effort, not a security control. When the expected
+    internals are not there, or a swap at download start fails, nothing stays
+    swapped and the download goes on without teardown. When the swap fails
+    for a proxy manager requests creates later, only that manager stays
+    untracked. Either way ``on_unavailable`` gets a description of the
+    problem.
     """
     adapters = getattr(getattr(client, "session", None), "adapters", None)
     if not hasattr(adapters, "values"):
-        on_unavailable("session.adapters")
+        on_unavailable("missing session.adapters")
         return
     unique = list({id(a): a for a in adapters.values()}.values())
     missing: list[str] = []
@@ -404,7 +429,7 @@ def _track_connections(
         else:
             missing.extend(_missing_pool_internals(manager, f"{name}.poolmanager"))
     if missing:
-        on_unavailable(", ".join(dict.fromkeys(missing)))
+        on_unavailable("missing " + ", ".join(dict.fromkeys(missing)))
         return
 
     def tracked_pool(pool_cls: type) -> type:
@@ -412,31 +437,91 @@ def _track_connections(
 
         def connect(self: Any) -> None:
             conn_cls.connect(self)
-            teardown.register(self.sock)
+            sock = getattr(self, "sock", None)
+            if sock is not None:
+                teardown.register(sock)
 
         tracked_conn = type(f"_Tracked{conn_cls.__name__}", (conn_cls,), {"connect": connect})
         return type(f"_Tracked{pool_cls.__name__}", (pool_cls,), {"ConnectionCls": tracked_conn})
 
-    def install(manager: Any) -> Any:
-        if getattr(manager, "_ankimcp_tracked", False):
-            return manager
-        missing_here = _missing_pool_internals(manager, type(manager).__name__)
-        if missing_here:
-            on_unavailable(", ".join(missing_here))
-            return manager
-        manager.pool_classes_by_scheme = {
+    def tracked_classes(manager: Any) -> dict[Any, type]:
+        return {
             scheme: tracked_pool(cls)
             for scheme, cls in manager.pool_classes_by_scheme.items()
         }
-        manager._ankimcp_tracked = True
+
+    tracked_managers: set[int] = set()
+
+    def install(manager: Any) -> Any:
+        """Track a proxy manager requests creates later; never fails the request."""
+        if id(manager) in tracked_managers:
+            return manager
+        missing_here = _missing_pool_internals(manager, type(manager).__name__)
+        if missing_here:
+            on_unavailable("missing " + ", ".join(missing_here))
+            return manager
+        swaps = _AttributeSwaps()
+        try:
+            swaps.set(manager, "pool_classes_by_scheme", tracked_classes(manager))
+        except _SWAP_ERRORS as exc:
+            swaps.undo()
+            on_unavailable(
+                f"could not track {type(manager).__name__} pool classes: {type(exc).__name__}"
+            )
+            return manager
+        tracked_managers.add(id(manager))
         return manager
 
-    for adapter in unique:
-        install(adapter.poolmanager)
-        proxy_manager_for = adapter.proxy_manager_for
-        adapter.proxy_manager_for = (
-            lambda proxy, _original=proxy_manager_for, **kwargs: install(_original(proxy, **kwargs))
+    swaps = _AttributeSwaps()
+    try:
+        for adapter in unique:
+            manager = adapter.poolmanager
+            swaps.set(manager, "pool_classes_by_scheme", tracked_classes(manager))
+            proxy_manager_for = adapter.proxy_manager_for
+            swaps.set(
+                adapter,
+                "proxy_manager_for",
+                lambda proxy, _original=proxy_manager_for, **kwargs: install(_original(proxy, **kwargs)),
+            )
+            tracked_managers.add(id(manager))
+    except _SWAP_ERRORS as exc:
+        # Leave the client exactly as it was: stock classes, no teardown.
+        swaps.undo()
+        on_unavailable(
+            f"could not hook {type(adapter).__name__} pool or proxy classes: {type(exc).__name__}"
         )
+
+
+# Subclassing a class urllib3 or Anki made final, or assigning to an object
+# that refuses new attributes.
+_SWAP_ERRORS = (TypeError, AttributeError)
+
+
+class _AttributeSwaps:
+    """Attribute assignments that can be undone as a whole."""
+
+    def __init__(self) -> None:
+        self._undo: list[tuple[Any, str, bool, Any]] = []
+
+    def set(self, obj: Any, name: str, value: Any) -> None:
+        # Without an instance __dict__ (slots) the value lives in a slot:
+        # undo must put the old value back, not delete the slot.
+        instance_dict = getattr(obj, "__dict__", None)
+        had_own = instance_dict is None or name in instance_dict
+        old = getattr(obj, name, None)
+        setattr(obj, name, value)
+        self._undo.append((obj, name, had_own, old))
+
+    def undo(self) -> None:
+        for obj, name, had_own, old in reversed(self._undo):
+            try:
+                if had_own:
+                    setattr(obj, name, old)
+                else:
+                    delattr(obj, name)
+            except _SWAP_ERRORS:
+                pass
+        self._undo.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -447,19 +532,29 @@ def prepare_url(url: str) -> str:
     """Return ``url`` as requests will send it, or raise a HandlerError.
 
     The result is what must be validated and what must be sent: requests
-    connects to ``urlparse(result).hostname`` and prepares an already
-    prepared URL to itself (checked here; a URL for which that fails is
-    refused). Pure: no I/O. A non-HTTP(S) scheme raises
-    ``MediaUrlSchemeError``; a URL with characters parsers disagree on, or one
+    connects to ``urlparse(result).hostname``, and the result must prepare to
+    itself. The URL is prepared three times. The second preparation is the
+    settled form, because one preparation is not always stable: requests
+    decodes ``%2e`` to ``.`` after urllib3 has already removed dot segments,
+    so ``/%2e/x`` becomes ``/./x`` and only then ``/x``. The third must equal
+    the second, and the settled form must keep the first one's scheme and
+    authority; otherwise the URL is refused. A settled host with an empty or
+    over-long DNS label is refused as well. Pure: no I/O. A non-HTTP(S)
+    scheme raises ``MediaUrlSchemeError`` (``MediaUrlNotHttpError`` when the
+    scheme is not quoted); a URL with characters parsers disagree on, or one
     requests cannot prepare, raises ``MediaUrlMalformedError``.
     """
+    # Raised after, not inside, the except blocks below: the caught
+    # ValueError's text can quote the netloc, password included.
     try:
         scheme = urllib.parse.urlsplit(url).scheme.lower()
     except ValueError:
+        scheme = None
+    if scheme is None:
         logger.warning("Media URL refused (unparseable): %s", _log_url(url))
-        raise MediaUrlMalformedError() from None
+        raise MediaUrlMalformedError()
     if scheme not in ("http", "https"):
-        raise MediaUrlSchemeError(scheme or "<empty>")
+        raise _scheme_error(url, scheme)
 
     if _WHITESPACE_OR_CONTROL_RE.search(url) or not _SCHEME_PREFIX_RE.match(url):
         logger.warning("Media URL refused (ambiguous syntax): %s", _log_url(url))
@@ -471,36 +566,119 @@ def prepare_url(url: str) -> str:
 
     from requests.models import PreparedRequest
 
+    def prepare_once(value: str) -> str:
+        prepared = PreparedRequest()
+        prepared.prepare_url(value, None)
+        return prepared.url
+
+    failure: Optional[str] = None
+    first = settled = check = ""
     try:
-        first = PreparedRequest()
-        first.prepare_url(url, None)
-        again = PreparedRequest()
-        again.prepare_url(first.url, None)
+        first = prepare_once(url)
+        settled = prepare_once(first)
+        check = prepare_once(settled)
     except Exception as exc:
+        failure = type(exc).__name__
+    if failure is not None:
         logger.warning(
-            "Media URL refused (requests cannot prepare it, %s): %s",
-            type(exc).__name__, _log_url(url),
+            "Media URL refused (requests cannot prepare it, %s): %s", failure, _log_url(url)
         )
-        raise MediaUrlMalformedError() from None
-    if again.url != first.url:
+        raise MediaUrlMalformedError()
+    if check != settled:
         logger.warning("Media URL refused (unstable preparation): %s", _log_url(url))
         raise MediaUrlMalformedError()
-    return first.url
+    if urllib.parse.urlsplit(settled)[:2] != urllib.parse.urlsplit(first)[:2]:
+        logger.warning("Media URL refused (authority changed in preparation): %s", _log_url(url))
+        raise MediaUrlMalformedError()
+    if not _host_labels_ok(urllib.parse.urlsplit(settled).hostname or ""):
+        # requests accepts these, but the IDNA codec getaddrinfo uses raises
+        # UnicodeError ("label empty or too long") instead of resolving.
+        logger.warning("Media URL refused (empty or over-long host label): %s", _log_url(settled))
+        raise MediaUrlMalformedError()
+    return settled
+
+
+def _host_labels_ok(host: str) -> bool:
+    """DNS label rules for a prepared (ASCII) host: no empty label except one
+    trailing dot, none longer than 63 characters. IPv6 literals are exempt."""
+    if ":" in host:
+        return True
+    labels = host[:-1].split(".") if host.endswith(".") else host.split(".")
+    return all(0 < len(label) <= 63 for label in labels)
+
+
+_MAX_SHOWN_SCHEME = 16
+# Server-controlled text (reason phrase, Content-Encoding) quoted in an error.
+_MAX_SERVER_TEXT = 80
+
+
+def _scheme_error(url: str, scheme: str) -> MediaUrlSchemeError:
+    """The error for a non-http(s) URL. Its message also reaches the log
+    through the handler-error line, so the scheme is quoted only when it is
+    short and written as ``scheme://``: in ``alice:PASSWORD@host`` the
+    "scheme" is a user name."""
+    if scheme and len(scheme) <= _MAX_SHOWN_SCHEME and url[len(scheme):len(scheme) + 3] == "://":
+        return MediaUrlSchemeError(scheme)
+    return MediaUrlNotHttpError()
+
+
+_LOG_SCHEME_RE = re.compile(r"^(https?):", re.IGNORECASE)
+# Anything up to an "@" in the path could be userinfo a parser misplaced.
+_LOG_USERINFO_RE = re.compile(r"[^/]*@")
+
+
+def _is_unsafe_for_log(char: str) -> bool:
+    """Characters that could forge or hide log content: everything
+    ``str.isprintable`` rejects (Cc incl. C1 and NEL, Cf incl. bidi
+    overrides, Zl, Zp, Zs other than space, unassigned and surrogates)."""
+    return not char.isprintable()
+
+
+def _escape_for_log(text: str) -> str:
+    return "".join(
+        char.encode("unicode_escape").decode("ascii") if _is_unsafe_for_log(char) else char
+        for char in text
+    )
 
 
 def _log_url(url: str) -> str:
-    """``scheme://host[:port]/path`` for the log: no credentials, query or
-    fragment (pre-signed URLs carry their secret in the query)."""
+    """A log-safe form of ``url``: ``scheme://host[:port]/path``.
+
+    Never credentials, query or fragment (pre-signed URLs carry their secret
+    in the query), every non-printable character escaped. Only an http(s)
+    URL with an authority that can be read unambiguously is shown; anything
+    else is a placeholder that names no host: a URL with another scheme, no
+    ``//``, an authority containing a backslash, ``%``, whitespace or any
+    non-printable character, an unparseable authority or no host. A parse of
+    such a URL could name a host that was never involved, or put the userinfo
+    into the path.
+    """
+    match = _LOG_SCHEME_RE.match(url)
+    if match is None:
+        return "<non-http URL>"
+    scheme = match.group(1).lower()
+    if not _SCHEME_PREFIX_RE.match(url):
+        return f"<{scheme} URL without a //authority>"
+    authority = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
+    if (
+        _WHITESPACE_OR_CONTROL_RE.search(authority)
+        or any(char in authority for char in _AMBIGUOUS_AUTHORITY_CHARS)
+        or any(_is_unsafe_for_log(char) for char in authority)
+    ):
+        return f"<{scheme} URL with an ambiguous authority>"
     try:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname or ""
         port = parts.port
     except ValueError:
-        return "<unparseable URL>"
+        return f"<{scheme} URL with an unparseable authority>"
+    if not host:
+        return f"<{scheme} URL without a host>"
     if ":" in host:
         host = f"[{host}]"
     netloc = host if port is None else f"{host}:{port}"
-    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))[:300]
+    path = _escape_for_log(_LOG_USERINFO_RE.sub("***@", parts.path))
+    return f"{scheme}://{netloc}{path}"[:300]
 
 
 # ---------------------------------------------------------------------------
@@ -510,8 +688,8 @@ def _log_url(url: str) -> str:
 class _Redirect(Exception):
     """Raised by the response hook to hand a redirect back to the hop loop."""
 
-    def __init__(self, target: str) -> None:
-        super().__init__(target)
+    def __init__(self, target: Optional[str]) -> None:
+        super().__init__()
         self.target = target
 
 
@@ -521,16 +699,21 @@ def _stop_at_redirect(session: Any) -> Callable[..., None]:
     requests dispatches session hooks for every response inside
     ``Session.send``, before ``resolve_redirects`` would read the redirect's
     body and send the next request; raising here ends ``HttpClient.get`` with
-    the absolute redirect target instead.
+    the absolute redirect target instead (``None`` when the Location cannot
+    be resolved against the response URL, e.g. ``//[``).
     """
 
     def hook(response: Any, *args: Any, **kwargs: Any) -> None:
         if not response.is_redirect:
             return None
-        location = session.get_redirect_target(response)
-        target, _fragment = urllib.parse.urldefrag(
-            urllib.parse.urljoin(response.url, location)
-        )
+        target: Optional[str]
+        try:
+            location = session.get_redirect_target(response)
+            target, _fragment = urllib.parse.urldefrag(
+                urllib.parse.urljoin(response.url, location)
+            )
+        except ValueError:
+            target = None
         response.close()
         raise _Redirect(target)
 
@@ -571,16 +754,29 @@ class MediaDownloader:
             client.session.hooks.setdefault("response", []).append(
                 _stop_at_redirect(client.session)
             )
-            target = url
+            target: Optional[str] = url
+            # The prepared form of the client's URL: logs name the host as it
+            # is sent (punycode), never the client's raw spelling of it.
+            origin = ""
             for hop in range(self._limits.max_redirects + 1):
-                prepared = self._check_target(target, hop, deadline, teardown, shown)
+                prepared = self._check_target(target, hop, origin, deadline, teardown, shown)
+                if hop == 0:
+                    origin = prepared
+                redirected = False
                 try:
-                    response = self._send(client, prepared, deadline, teardown, shown)
+                    response = self._send(client, prepared, origin, deadline, teardown, shown)
                 except _Redirect as redirect:
-                    target = redirect.target
+                    redirected, target = True, redirect.target
+                if redirected:
+                    if target is None:
+                        logger.warning(
+                            "Media URL redirect refused: url=%s, from=%s, reason=unreadable Location",
+                            _log_url(origin), _log_url(prepared),
+                        )
+                        raise MediaRedirectMalformedError(shown)
                     continue
                 try:
-                    return self._read_body(response, deadline, teardown, shown)
+                    return self._read_body(response, prepared, origin, deadline, teardown, shown)
                 finally:
                     response.close()
             raise MediaDownloadError(
@@ -592,30 +788,47 @@ class MediaDownloader:
             client.close()
 
     def _check_target(
-        self, target: str, hop: int, deadline: float, teardown: _Teardown, shown: str
+        self, target: str, hop: int, origin: str, deadline: float, teardown: _Teardown, shown: str
     ) -> str:
         self._remaining(deadline, teardown, shown)
-        if hop == 0:
-            prepared = prepare_url(target)
-            self._validate_url(prepared)
-            return prepared
+        refusal: Optional[HandlerError] = None
+        prepared: Optional[str] = None
         try:
             prepared = prepare_url(target)
             self._validate_url(prepared)
         except HandlerError as exc:
-            logger.warning(
-                "Media URL redirect refused: url=%s, redirect_target=%s, reason=%s",
-                _log_url(shown),
-                _log_url(target),
-                exc.message,
-            )
-            if isinstance(exc, MediaUrlMalformedError):
-                raise MediaRedirectMalformedError(shown) from exc
-            raise MediaRedirectBlockedError(shown) from exc
-        return prepared
+            refusal = exc
+        if refusal is None and prepared is not None:
+            return prepared
+        # Raised outside the handler, and with the refusal's own links cut:
+        # the validator may have raised it while handling a parse or DNS error
+        # whose text can quote the URL.
+        refusal.__cause__ = refusal.__context__ = None
+        if hop == 0:
+            raise refusal
+        # The refusal's message can quote server-controlled text (the
+        # redirect's scheme, which may really be a user name), so the log
+        # gets a fixed description of the refusal kind instead.
+        # A target that was prepared is logged as sent (punycode host); one
+        # that could not be prepared gets _log_url's placeholder/escaped form.
+        logger.warning(
+            "Media URL redirect refused: url=%s, redirect_target=%s, reason=%s",
+            _log_url(origin),
+            _log_url(prepared if prepared is not None else target),
+            _refusal_reason(refusal),
+        )
+        if isinstance(refusal, MediaUrlMalformedError):
+            raise MediaRedirectMalformedError(shown)
+        raise MediaRedirectBlockedError(shown)
 
     def _send(
-        self, client: HttpClientLike, prepared: str, deadline: float, teardown: _Teardown, shown: str
+        self,
+        client: HttpClientLike,
+        prepared: str,
+        origin: str,
+        deadline: float,
+        teardown: _Teardown,
+        shown: str,
     ) -> Any:
         # HttpClient.get reads self.timeout on every call, so setting it per
         # hop keeps both the connect and each socket read inside the deadline.
@@ -627,21 +840,38 @@ class MediaDownloader:
         except (_Redirect, HandlerError):
             raise
         except Exception as exc:
-            raise self._network_error(exc, deadline, teardown, shown) from exc
+            error = self._network_error(exc, prepared, origin, deadline, teardown, shown)
+        # Raised outside the handler: the library exception (its text holds
+        # the full URL) must not ride along as __cause__/__context__.
+        raise error
 
-    def _read_body(self, response: Any, deadline: float, teardown: _Teardown, shown: str) -> bytes:
+    def _read_body(
+        self,
+        response: Any,
+        prepared: str,
+        origin: str,
+        deadline: float,
+        teardown: _Teardown,
+        shown: str,
+    ) -> bytes:
         # A teardown that shut the socket mid-headers can leave requests with a
         # response built from the partial headers; never use it.
         self._remaining(deadline, teardown, shown)
         status = response.status_code
+        # The reason phrase and Content-Encoding are server-controlled and end
+        # up in the error message, which the handler-error line also logs:
+        # bounded and escaped.
         if not 200 <= status < 300:
-            raise MediaHttpStatusError(status, response.reason or "", shown)
+            raise MediaHttpStatusError(
+                status, _escape_for_log((response.reason or "")[:_MAX_SERVER_TEXT]), shown
+            )
 
         headers = response.headers
         encoding = headers.get("Content-Encoding", "").strip().lower()
         if encoding not in ("", "identity"):
+            shown_encoding = _escape_for_log(encoding[:_MAX_SERVER_TEXT])
             raise MediaDownloadError(
-                f"Server sent a compressed response (Content-Encoding: {encoding})",
+                f"Server sent a compressed response (Content-Encoding: {shown_encoding})",
                 hint="Only uncompressed downloads are supported; use a direct link to the file.",
                 url=shown,
             )
@@ -651,7 +881,7 @@ class MediaDownloader:
         if declared is not None and declared > max_bytes:
             logger.warning(
                 "Media URL download refused: url=%s, content_length=%d, limit=%d",
-                _log_url(shown), declared, max_bytes,
+                _log_url(origin), declared, max_bytes,
             )
             raise MediaDownloadTooLargeError(max_bytes, shown)
 
@@ -668,17 +898,20 @@ class MediaDownloader:
         body = io.BytesIO()
         while True:
             self._remaining(deadline, teardown, shown)
+            error: Optional[MediaDownloadError] = None
             try:
                 chunk = read1(_CHUNK_SIZE, decode_content=False)
             except Exception as exc:
-                raise self._network_error(exc, deadline, teardown, shown) from exc
+                error = self._network_error(exc, prepared, origin, deadline, teardown, shown)
+            if error is not None:
+                raise error  # outside the handler, as in _send
             if not chunk:
                 break
             body.write(chunk)
             if body.tell() > max_bytes:
                 logger.warning(
                     "Media URL download stopped at the size limit: url=%s, limit=%d",
-                    _log_url(shown), max_bytes,
+                    _log_url(origin), max_bytes,
                 )
                 raise MediaDownloadTooLargeError(max_bytes, shown)
         self._remaining(deadline, teardown, shown)
@@ -693,13 +926,22 @@ class MediaDownloader:
         return remaining
 
     def _network_error(
-        self, exc: Exception, deadline: float, teardown: _Teardown, shown: str
+        self,
+        exc: Exception,
+        contacted: str,
+        origin: str,
+        deadline: float,
+        teardown: _Teardown,
+        shown: str,
     ) -> MediaDownloadError:
         # Library error text embeds the full URL (and any proxy URL), so
         # neither the client nor the log gets it: type and description only.
+        # ``contacted`` is the hop that failed, which after a redirect is not
+        # the URL the client asked for (``origin``, in its prepared form).
         logger.warning(
-            "Media URL download failed: url=%s, error=%s (%s)",
-            _log_url(shown), type(exc).__name__, _describe_network_error(exc),
+            "Media URL download failed: url=%s, contacting=%s, error=%s (%s)",
+            _log_url(origin), _log_url(contacted), type(exc).__name__,
+            _describe_network_error(exc),
         )
         if teardown.aborted:
             return MediaDownloadError("Download was abandoned", url=shown)
@@ -714,6 +956,17 @@ class MediaDownloader:
             hint="Check the URL and that the server is reachable.",
             url=shown,
         )
+
+
+def _refusal_reason(refusal: HandlerError) -> str:
+    """A fixed, bounded description of why a URL was refused, for the log."""
+    if isinstance(refusal, MediaUrlSchemeError):
+        return "scheme is not http(s)"
+    if isinstance(refusal, MediaUrlMalformedError):
+        return "malformed or ambiguous URL"
+    if isinstance(refusal, MediaUrlBlockedError):
+        return "restricted network address"
+    return type(refusal).__name__[:80]
 
 
 def _declared_length(headers: Any) -> Optional[int]:
@@ -810,6 +1063,7 @@ async def download_media(
     slots: DownloadSlots,
     client_factory: HttpClientFactory = anki_http_client,
     clock: Clock = time.monotonic,
+    on_teardown_unavailable: Callable[[str], None] = _TEARDOWN_UNAVAILABLE,
 ) -> bytes:
     """Download ``url`` within ``limits`` without blocking the event loop.
 
@@ -818,12 +1072,14 @@ async def download_media(
     it is contacted, and must raise a HandlerError to refuse one. Returns the
     body; raises a HandlerError for every failure. Waiting stops at the
     deadline even if the worker is still blocked; the download is then torn
-    down and its late result discarded. ``slots`` caps concurrent workers.
+    down and its late result discarded. ``slots`` caps concurrent workers;
+    ``on_teardown_unavailable`` is the one-time warning used when teardown
+    cannot be installed.
     """
     shown = mask_url_credentials(url)
     # Pure syntax check first, so a bad URL gets its own error even when every
     # slot is busy. The worker prepares it again (same result) per hop.
-    prepare_url(url)
+    origin = prepare_url(url)
     if not slots.try_acquire():
         logger.warning("Media URL download refused: %d downloads in progress", slots.limit)
         raise MediaDownloadBusyError(slots.limit, shown)
@@ -834,6 +1090,7 @@ async def download_media(
             validate_url=validate_url,
             limits=limits,
             clock=clock,
+            on_teardown_unavailable=on_teardown_unavailable,
         )
         teardown = _Teardown()
         deadline = clock() + limits.timeout_seconds
@@ -851,7 +1108,7 @@ async def download_media(
         teardown.abort()
         logger.warning(
             "Media URL download abandoned at its %gs deadline: url=%s",
-            limits.timeout_seconds, _log_url(shown),
+            limits.timeout_seconds, _log_url(origin),
         )
         raise MediaDownloadTimeoutError(limits.timeout_seconds, shown) from None
     except BaseException:

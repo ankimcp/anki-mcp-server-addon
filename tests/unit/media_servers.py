@@ -145,9 +145,19 @@ def body(data: bytes, *, content_length: bool = True, headers: dict[str, str] | 
 
 
 def redirect(location: str, status: int = 302, *, hold_body: bool = False) -> Route:
+    # send_header encodes latin-1 only. A real server puts a non-latin-1
+    # Location on the wire as raw UTF-8 bytes; re-spelling those bytes as a
+    # latin-1 string makes send_header emit exactly them. A latin-1-encodable
+    # location (all ASCII ones included) is sent as before.
+    try:
+        location.encode("latin-1")
+        wire_location = location
+    except UnicodeEncodeError:
+        wire_location = location.encode("utf-8").decode("latin-1")
+
     def route(h: BaseHTTPRequestHandler, srv: Server) -> None:
         h.send_response(status)
-        h.send_header("Location", location)
+        h.send_header("Location", wire_location)
         if hold_body:
             # A redirect that promises a huge body and never sends it: only a
             # client that reads redirect bodies would get stuck on it.

@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 import pytest
 import requests
+import urllib3.poolmanager
 
 from anki_mcp_server import media_download
 from anki_mcp_server.config import Config
@@ -263,6 +264,99 @@ class TestValidatedUrlIsSentUrl:
     def test_non_http_scheme_keeps_its_specific_error(self) -> None:
         with pytest.raises(MediaUrlSchemeError):
             prepare_url("file:///etc/passwd")
+
+    @pytest.mark.parametrize(
+        "url, prepared",
+        [
+            ("https://example.com/%2e/x.png", "https://example.com/x.png"),
+            ("https://example.com/a/%2E%2E/x.png", "https://example.com/x.png"),
+            ("https://example.com/%2e%2e/%2e%2e/x.png", "https://example.com/x.png"),
+        ],
+        ids=["dot", "dot_dot", "above_root"],
+    )
+    def test_encoded_dot_segments_are_prepared_to_a_fixed_point(self, url: str, prepared: str) -> None:
+        # requests decodes %2e only after urllib3 removed dot segments, so one
+        # preparation is not yet stable; the path settles, the host never moves.
+        assert prepare_url(url) == prepared
+        assert prepare_url(prepared) == prepared
+
+    def test_encoded_dot_segment_url_is_validated_and_sent_settled(self, serve) -> None:
+        server = serve({"/img.png": body(b"abc")})
+        validated: list[str] = []
+        requested: list[str] = []
+
+        def recording(url: str) -> None:
+            validated.append(url)
+            ALLOW_LOOPBACK(url)
+
+        def recording_factory() -> Any:
+            client = client_factory()
+            original_get = client.get
+
+            def get(url: str, headers: dict[str, str] | None = None) -> Any:
+                requested.append(url)
+                return original_get(url, headers)
+
+            client.get = get
+            return client
+
+        url = f"http://127.0.0.1:{server.port}/%2e/img.png"
+        assert fetch(url, validate=recording, factory=recording_factory) == b"abc"
+        assert validated == requested == [server.url("/img.png")]
+        assert server.paths() == ["/img.png"]
+
+    def test_redirect_to_an_encoded_dot_segment_is_followed_settled(self, serve) -> None:
+        server = serve({"/r": redirect("/a/%2E%2E/img.png"), "/img.png": body(b"abc")})
+        validated: list[str] = []
+        requested: list[str] = []
+
+        def recording(url: str) -> None:
+            validated.append(url)
+            ALLOW_LOOPBACK(url)
+
+        def recording_factory() -> Any:
+            client = client_factory()
+            original_get = client.get
+
+            def get(url: str, headers: dict[str, str] | None = None) -> Any:
+                requested.append(url)
+                return original_get(url, headers)
+
+            client.get = get
+            return client
+
+        assert fetch(server.url("/r"), validate=recording, factory=recording_factory) == b"abc"
+        assert validated == requested == [server.url("/r"), server.url("/img.png")]
+        assert server.paths() == ["/r", "/img.png"]
+
+    @staticmethod
+    def _patch_prepare(monkeypatch, rewrite: Callable[[str, int], str]) -> None:
+        """Make every PreparedRequest.prepare_url call pass its result through
+        ``rewrite(url, call_number)`` (same signature on both requests lines)."""
+        original = requests.models.PreparedRequest.prepare_url
+        calls = {"n": 0}
+
+        def patched(self: Any, url: Any, params: Any) -> None:
+            original(self, url, params)
+            calls["n"] += 1
+            self.url = rewrite(self.url, calls["n"])
+
+        monkeypatch.setattr(requests.models.PreparedRequest, "prepare_url", patched)
+
+    def test_authority_that_moves_between_preparations_is_refused(self, monkeypatch) -> None:
+        # From the second preparation on, the host changes: the settled form
+        # is self-consistent, but it is not the authority the URL started with.
+        self._patch_prepare(
+            monkeypatch,
+            lambda url, n: url.replace("good.example", "evil.example") if n >= 2 else url,
+        )
+        with pytest.raises(MediaUrlMalformedError):
+            prepare_url("http://good.example/x.png")
+
+    def test_url_that_never_settles_is_refused(self, monkeypatch) -> None:
+        self._patch_prepare(monkeypatch, lambda url, n: f"{url}{n}")
+        with pytest.raises(MediaUrlMalformedError):
+            prepare_url("http://good.example/x.png")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -504,7 +598,7 @@ def opaque_client_factory() -> Any:
 class TestTeardownUnavailable:
     def test_download_still_works_and_warns_once(self, serve, caplog) -> None:
         server = serve({"/img.png": body(b"abc")})
-        warn = WarnOnce("teardown unavailable: missing %s")
+        warn = WarnOnce("teardown unavailable: %s")
         downloader = MediaDownloader(
             client_factory=opaque_client_factory,
             validate_url=ALLOW_LOOPBACK,
@@ -518,6 +612,150 @@ class TestTeardownUnavailable:
         assert len(warnings) == 1
         assert "_OpaqueAdapter.proxy_manager_for" in warnings[0]
         assert "_OpaqueAdapter.poolmanager" in warnings[0]
+
+    @pytest.mark.asyncio
+    async def test_warning_is_injectable_on_the_async_path(self, serve, caplog) -> None:
+        server = serve({"/img.png": body(b"abc")})
+        warn = WarnOnce("async teardown unavailable: %s")
+        with caplog.at_level(logging.WARNING, logger="anki_mcp_server.media_download"):
+            for _ in range(2):
+                assert await download(
+                    server.url("/img.png"),
+                    client_factory=opaque_client_factory,
+                    on_teardown_unavailable=warn,
+                ) == b"abc"
+        messages = [r.getMessage() for r in caplog.records]
+        assert sum("async teardown unavailable" in m for m in messages) == 1
+        # The process-wide instance was not used.
+        assert not any(m.startswith("Media download teardown unavailable") for m in messages)
+
+    def test_partial_swap_is_undone_and_the_download_continues(self, serve, caplog) -> None:
+        # "https://" sorts first in session.adapters, so its swap succeeds
+        # before the "http://" adapter refuses the proxy hook: everything
+        # already swapped must be put back.
+        server = serve({"/img.png": body(b"abc")})
+        # fetch() closes the client when it is done, and HttpClient.close()
+        # (and the stand-in's) sets client.session to None, so the adapters
+        # and their stock pool-class tables are captured up front.
+        adapters: dict[str, Any] = {}
+        stock: dict[str, dict[Any, type]] = {}
+
+        def factory() -> Any:
+            client = client_factory()
+            client.session.mount("https://", requests.adapters.HTTPAdapter())
+            client.session.mount("http://", _NoProxyHookAdapter())
+            adapters.update(client.session.adapters)
+            for prefix, adapter in adapters.items():
+                stock[prefix] = dict(adapter.poolmanager.pool_classes_by_scheme)
+            return client
+
+        warn = WarnOnce("partial teardown unavailable: %s")
+        downloader = MediaDownloader(
+            client_factory=factory,
+            validate_url=ALLOW_LOOPBACK,
+            limits=limits(),
+            on_teardown_unavailable=warn,
+        )
+        with caplog.at_level(logging.WARNING, logger="anki_mcp_server.media_download"):
+            assert downloader.fetch(server.url("/img.png"), time.monotonic() + 5.0) == b"abc"
+
+        assert list(adapters) == ["https://", "http://"]
+        for prefix, adapter in adapters.items():
+            assert "proxy_manager_for" not in vars(adapter), prefix
+            assert adapter.poolmanager.pool_classes_by_scheme == stock[prefix], prefix
+            assert not any(
+                cls.__name__.startswith("_Tracked")
+                for cls in adapter.poolmanager.pool_classes_by_scheme.values()
+            ), prefix
+        assert [r.getMessage() for r in caplog.records if "partial teardown" in r.getMessage()] == [
+            "partial teardown unavailable: could not hook _NoProxyHookAdapter "
+            "pool or proxy classes: AttributeError"
+        ]
+
+    def test_later_proxy_manager_failure_leaves_direct_tracking_in_place(self, serve, caplog) -> None:
+        server = serve({"/img.png": body(b"abc")})
+        adapters: list[Any] = []
+
+        def factory() -> Any:
+            client = client_factory()
+            adapter = _FrozenProxyManagerAdapter()
+            client.session.mount("http://", adapter)
+            adapters.append(adapter)
+            return client
+
+        warn = WarnOnce("proxy teardown unavailable: %s")
+        downloader = MediaDownloader(
+            client_factory=factory,
+            validate_url=ALLOW_LOOPBACK,
+            limits=limits(),
+            on_teardown_unavailable=warn,
+        )
+        with caplog.at_level(logging.WARNING, logger="anki_mcp_server.media_download"):
+            assert downloader.fetch(server.url("/img.png"), time.monotonic() + 5.0) == b"abc"
+            (adapter,) = adapters
+            # The hook installed for proxy managers requests creates later.
+            manager = adapter.proxy_manager_for("http://proxy.invalid:3128")
+
+        assert isinstance(manager, _FrozenProxyManager)
+        assert manager.pool_classes_by_scheme == _FrozenProxyManager.STOCK
+        assert all(
+            cls.__name__.startswith("_Tracked")
+            for cls in adapter.poolmanager.pool_classes_by_scheme.values()
+        )
+        assert [r.getMessage() for r in caplog.records if "proxy teardown" in r.getMessage()] == [
+            "proxy teardown unavailable: could not track _FrozenProxyManager pool classes: AttributeError"
+        ]
+
+
+class TestAttributeSwaps:
+    def test_undo_restores_a_slot_instead_of_deleting_it(self) -> None:
+        class Slotted:
+            __slots__ = ("pool_classes_by_scheme",)
+
+        target = Slotted()
+        target.pool_classes_by_scheme = {"http": "stock"}
+        swaps = media_download._AttributeSwaps()
+        swaps.set(target, "pool_classes_by_scheme", {"http": "tracked"})
+        swaps.undo()
+        assert target.pool_classes_by_scheme == {"http": "stock"}
+
+    def test_undo_removes_an_attribute_that_was_only_on_the_class(self) -> None:
+        class Plain:
+            def hook(self) -> str:
+                return "class"
+
+        target = Plain()
+        swaps = media_download._AttributeSwaps()
+        swaps.set(target, "hook", lambda: "instance")
+        swaps.undo()
+        assert "hook" not in vars(target)
+        assert target.hook() == "class"
+
+
+class _NoProxyHookAdapter(requests.adapters.HTTPAdapter):
+    """Passes attribute detection but refuses the proxy-hook assignment."""
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "proxy_manager_for":
+            raise AttributeError("read-only")
+        super().__setattr__(name, value)
+
+
+class _FrozenProxyManager:
+    """A proxy manager stand-in whose pool-class table cannot be replaced."""
+
+    STOCK = dict(urllib3.poolmanager.pool_classes_by_scheme)
+
+    def __init__(self) -> None:
+        object.__setattr__(self, "pool_classes_by_scheme", dict(self.STOCK))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("frozen")
+
+
+class _FrozenProxyManagerAdapter(requests.adapters.HTTPAdapter):
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        return _FrozenProxyManager()
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +826,15 @@ class TestRedirects:
         assert "Too many redirects" in excinfo.value.message
         assert len(server.requests) == 4
 
+    def test_unresolvable_location_is_a_malformed_redirect(self, serve) -> None:
+        # urljoin raises ValueError ("Invalid IPv6 URL") for "//[" inside the
+        # response hook; that must not surface as a connection failure.
+        server = serve({"/r": redirect("//[")})
+        with pytest.raises(MediaRedirectMalformedError) as excinfo:
+            fetch(server.url("/r"))
+        assert excinfo.value.__context__ is None
+        assert server.paths() == ["/r"]
+
 
 # ---------------------------------------------------------------------------
 # Failures
@@ -618,6 +865,30 @@ class TestFailures:
             fetch(server.url("/img.png"))
         assert "compressed" in excinfo.value.message
 
+    def test_server_reason_phrase_is_cut_and_escaped(self, serve) -> None:
+        def long_reason(h: Any, _srv: Any) -> None:
+            h.send_response(404, "Bad\x07" + "R" * 500)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+
+        server = serve({"/img.png": long_reason})
+        with pytest.raises(MediaHttpStatusError) as excinfo:
+            fetch(server.url("/img.png"))
+        message = excinfo.value.message
+        assert message.startswith("HTTP error downloading file: 404 Bad\\x07RRR"), message
+        assert len(message) < 150, len(message)
+        assert message.isprintable(), repr(message)
+
+    def test_server_content_encoding_is_cut_and_escaped(self, serve) -> None:
+        encoding = "gzip\x07" + "y" * 500
+        server = serve({"/img.png": body(b"\x1f\x8b", headers={"Content-Encoding": encoding})})
+        with pytest.raises(MediaDownloadError) as excinfo:
+            fetch(server.url("/img.png"))
+        message = excinfo.value.message
+        assert "Content-Encoding: gzip\\x07yyy" in message, message
+        assert len(message) < 200, len(message)
+        assert message.isprintable(), repr(message)
+
     @pytest.mark.parametrize("route", [truncated, chunked_truncated], ids=["content_length", "chunked"])
     def test_truncated_body(self, serve, route) -> None:
         server = serve({"/img.png": route})
@@ -641,6 +912,9 @@ class TestFailures:
 
 _QUERY_SECRET = "SEKRET-QUERY-7f3a"
 _USER_SECRET = "SEKRET-PASS-91bc"
+# NEL (C1 control), LINE SEPARATOR, RIGHT-TO-LEFT OVERRIDE -- built with chr()
+# so no invisible character sits in this source file.
+_NON_PRINTABLE_CHARS = [chr(0x85), chr(0x2028), chr(0x202E)]
 
 
 def _secret_url(base: str, path: str) -> str:
@@ -657,6 +931,25 @@ def _assert_no_secret_logged(records: list[logging.LogRecord]) -> None:
         assert _QUERY_SECRET not in text, text
         assert _USER_SECRET not in text, text
         assert "alice" not in text, text
+
+
+def _assert_chain_is_clean(error: BaseException) -> None:
+    """No exception linked from ``error`` (cause or context) carries a secret.
+
+    The raised error's own ``data`` keeps the client's URL by design; only the
+    linked exceptions, which a ``logger.exception`` would print, are checked.
+    """
+    seen: set[int] = set()
+    linked = [error.__cause__, error.__context__]
+    while linked:
+        current = linked.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        text = f"{current!s} {current!r}"
+        assert _QUERY_SECRET not in text, text
+        assert _USER_SECRET not in text, text
+        linked.extend([current.__cause__, current.__context__])
 
 
 class TestLogsCarryNoSecrets:
@@ -685,10 +978,285 @@ class TestLogsCarryNoSecrets:
         _assert_no_secret_logged(self.caplog.records)
 
     def test_connection_failure(self) -> None:
-        with pytest.raises(MediaDownloadError):
+        with pytest.raises(MediaDownloadError) as excinfo:
             fetch(_secret_url(f"http://127.0.0.1:{unused_port()}", "/img.png"))
         assert any("download failed" in r.getMessage() for r in self.caplog.records)
         _assert_no_secret_logged(self.caplog.records)
+        # requests' own exception text holds the full URL: it must not ride along.
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+        _assert_chain_is_clean(excinfo.value)
+
+    def test_truncated_body_error_chain(self, serve) -> None:
+        server = serve({"/img.png": truncated})
+        with pytest.raises(MediaDownloadTruncatedError) as excinfo:
+            fetch(_secret_url(server.url(""), "/img.png"))
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+        _assert_no_secret_logged(self.caplog.records)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            f"http:alice:{_USER_SECRET}@example.com/x.png",
+            f"http:/alice:{_USER_SECRET}@example.com/x.png?q={_QUERY_SECRET}",
+        ],
+        ids=["no_slashes", "one_slash"],
+    )
+    def test_url_without_double_slash(self, url: str) -> None:
+        with pytest.raises(MediaUrlMalformedError):
+            fetch(url)
+        refused = [r.getMessage() for r in self.caplog.records if "refused" in r.getMessage()]
+        assert refused and all("example.com" not in m for m in refused), refused
+        _assert_no_secret_logged(self.caplog.records)
+
+    def test_backslash_authority_names_no_host(self) -> None:
+        with pytest.raises(MediaUrlMalformedError):
+            fetch(f"http://127.0.0.1\\@decoy.example/x.png?q={_QUERY_SECRET}")
+        refused = [r.getMessage() for r in self.caplog.records if "refused" in r.getMessage()]
+        assert refused, self.caplog.records
+        for message in refused:
+            assert "decoy.example" not in message
+            assert "127.0.0.1" not in message
+            assert "ambiguous authority" in message
+        _assert_no_secret_logged(self.caplog.records)
+
+    def test_control_characters_in_a_redirect_target_are_escaped(self, serve) -> None:
+        server = serve({})
+        server.routes["/r"] = redirect(f"/a\x01b.png?token={_QUERY_SECRET}")
+        with pytest.raises(MediaRedirectMalformedError):
+            fetch(_secret_url(server.url(""), "/r"))
+        messages = [r.getMessage() for r in self.caplog.records if r.name.startswith("anki_mcp_server")]
+        assert any("redirect refused" in m for m in messages)
+        assert not any("\x01" in m for m in messages)
+        assert any("\\x01" in m for m in messages)
+        _assert_no_secret_logged(self.caplog.records)
+
+    def test_unparseable_netloc_does_not_chain_its_text(self) -> None:
+        # urlsplit's ValueError quotes the whole netloc, password included
+        # ("... contains invalid characters under NFKC normalization").
+        url = f"http://alice:{_USER_SECRET}@a＃b.example/x.png?q={_QUERY_SECRET}"
+        with pytest.raises(MediaUrlMalformedError) as excinfo:
+            fetch(url)
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+        _assert_chain_is_clean(excinfo.value)
+        _assert_no_secret_logged(self.caplog.records)
+
+    @pytest.mark.parametrize(
+        "char", _NON_PRINTABLE_CHARS, ids=["nel", "line_separator", "bidi_override"]
+    )
+    def test_non_printable_characters_in_a_prepared_path_are_percent_encoded(self, char: str) -> None:
+        # Once prepared, the URL is logged as sent: requests percent-encodes
+        # the character, so the line carries that form and never the raw one.
+        url = f"http://127.0.0.1:{unused_port()}/a{char}b.png?q={_QUERY_SECRET}"
+        with pytest.raises(MediaDownloadError):
+            fetch(url)
+        messages = [r.getMessage() for r in self.caplog.records if r.name.startswith("anki_mcp_server")]
+        failed = [m for m in messages if "download failed" in m]
+        assert failed, messages
+        assert not any(char in m for m in messages), messages
+        encoded = urllib.parse.quote(char)
+        assert all(f"/a{encoded}b.png" in m for m in failed), failed
+        _assert_no_secret_logged(self.caplog.records)
+
+    @pytest.mark.parametrize(
+        "char", _NON_PRINTABLE_CHARS, ids=["nel", "line_separator", "bidi_override"]
+    )
+    def test_non_printable_characters_in_an_unprepared_path_are_escaped(self, char: str) -> None:
+        # The C0 control gets the URL refused before preparation, so the
+        # refusal line shows the client's own path, escaped.
+        url = f"http://127.0.0.1:{unused_port()}/a\x01{char}b.png?q={_QUERY_SECRET}"
+        with pytest.raises(MediaUrlMalformedError):
+            fetch(url)
+        messages = [r.getMessage() for r in self.caplog.records if r.name.startswith("anki_mcp_server")]
+        refused = [m for m in messages if "refused" in m]
+        assert refused, messages
+        assert not any(char in m or "\x01" in m for m in messages), messages
+        escaped = "\\x01" + char.encode("unicode_escape").decode("ascii")
+        assert any(f"/a{escaped}b.png" in m for m in refused), refused
+        _assert_no_secret_logged(self.caplog.records)
+
+    @pytest.mark.parametrize(
+        "char", _NON_PRINTABLE_CHARS, ids=["nel", "line_separator", "bidi_override"]
+    )
+    def test_non_printable_characters_in_the_host_give_a_placeholder(self, char: str) -> None:
+        with pytest.raises(MediaUrlMalformedError):
+            fetch(f"http://alice:{_USER_SECRET}@h{char}x.example/x.png")
+        messages = [r.getMessage() for r in self.caplog.records if r.name.startswith("anki_mcp_server")]
+        refused = [m for m in messages if "refused" in m]
+        assert refused, messages
+        assert not any(char in m for m in messages), messages
+        assert all("x.example" not in m for m in refused), refused
+        assert any("ambiguous authority" in m for m in refused), refused
+        _assert_no_secret_logged(self.caplog.records)
+
+    def test_non_http_redirect_target_names_no_host(self, serve) -> None:
+        server = serve({"/r": redirect("sekret://good.example/x.png")})
+        with pytest.raises(MediaRedirectBlockedError):
+            fetch(_secret_url(server.url(""), "/r"))
+        refused = [r.getMessage() for r in self.caplog.records if "redirect refused" in r.getMessage()]
+        assert refused, self.caplog.records
+        assert all("good.example" not in m and "sekret" not in m for m in refused), refused
+        assert any("<non-http URL>" in m for m in refused), refused
+        _assert_no_secret_logged(self.caplog.records)
+
+    def test_long_non_http_redirect_scheme_keeps_the_line_bounded(self, serve) -> None:
+        long_scheme = "a" * 5000
+        server = serve({"/r": redirect(f"{long_scheme}://good.example/x.png")})
+        with pytest.raises(MediaRedirectBlockedError) as excinfo:
+            fetch(_secret_url(server.url(""), "/r"))
+        refused = [r.getMessage() for r in self.caplog.records if "redirect refused" in r.getMessage()]
+        assert refused, self.caplog.records
+        for message in refused:
+            assert len(message) < 400, len(message)
+            assert "aaaaaaaaaa" not in message
+        # What the client sees: fixed text, and only its own URL as context.
+        error = excinfo.value
+        assert error.message == "URL redirect target is blocked"
+        assert "aaaaaaaaaa" not in (error.hint or "")
+        assert list(error.data) == ["url"]
+        assert "aaaaaaaaaa" not in error.data["url"]
+        assert _USER_SECRET not in error.data["url"]
+
+    def test_user_name_is_never_quoted_as_a_scheme(self) -> None:
+        # Without "//", the part before the first colon parses as the scheme.
+        with pytest.raises(MediaUrlSchemeError) as excinfo:
+            prepare_url(f"alice:{_USER_SECRET}@good.example/x.png")
+        assert "alice" not in excinfo.value.message
+        assert excinfo.value.message == "URL is not an http(s) URL"
+
+    @pytest.mark.parametrize(
+        "url",
+        ["javascript:alert(1)", "data:image/png;base64,iVBORw0KGgo=", "mailto:x@y.example", "example.com/x.png"],
+        ids=["javascript", "data", "mailto", "no_scheme"],
+    )
+    def test_scheme_without_double_slash_is_described_not_quoted(self, url: str) -> None:
+        with pytest.raises(MediaUrlSchemeError) as excinfo:
+            prepare_url(url)
+        assert excinfo.value.message == "URL is not an http(s) URL"
+        assert excinfo.value.hint == "Only http and https URLs are supported."
+        assert excinfo.value.code == "validation_error"
+
+    def test_scheme_written_with_double_slash_keeps_its_message(self) -> None:
+        with pytest.raises(MediaUrlSchemeError) as excinfo:
+            prepare_url("ftp://example.com/x.png")
+        assert excinfo.value.message == "URL scheme 'ftp' is not allowed"
+
+    @staticmethod
+    def _leaky_refusal(url: str) -> None:
+        """A validator that refuses while handling an error quoting the URL,
+        as validate_media_url does for parse and DNS failures."""
+        try:
+            raise ValueError(f"cannot resolve {url} ({_USER_SECRET})")
+        except ValueError:
+            raise MediaUrlBlockedError()
+
+    def test_validator_refusal_chain_is_cut_on_the_first_hop(self, serve) -> None:
+        server = serve({"/img.png": body(b"abc")})
+        with pytest.raises(MediaUrlBlockedError) as excinfo:
+            fetch(_secret_url(server.url(""), "/img.png"), validate=self._leaky_refusal)
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+        _assert_chain_is_clean(excinfo.value)
+        assert server.requests == []
+
+    def test_refused_redirect_error_reaches_no_secret(self, serve) -> None:
+        """End result for a redirect hop: nothing secret is reachable from the
+        refused redirect's error (it is a new error raised outside the
+        handler, so this holds with or without the refusal's chain cut)."""
+        server = serve({"/r": redirect(f"/next.png?token={_QUERY_SECRET}")})
+        first = prepare_url(_secret_url(server.url(""), "/r"))
+
+        def validate(url: str) -> None:
+            if url != first:
+                self._leaky_refusal(url)
+
+        with pytest.raises(MediaRedirectBlockedError) as excinfo:
+            fetch(_secret_url(server.url(""), "/r"), validate=validate)
+        assert excinfo.value.__context__ is None
+        _assert_chain_is_clean(excinfo.value)
+        assert server.paths() == [f"/r?X-Amz-Signature={_QUERY_SECRET}"]
+        _assert_no_secret_logged(self.caplog.records)
+
+    def test_refused_redirect_target_is_logged_as_prepared(self, serve) -> None:
+        raw_host = "рaypal.com"
+        server = serve({"/r": redirect(f"http://{raw_host}/x.png")})
+        first = server.url("/r")
+
+        def validate(url: str) -> None:
+            if url != first:
+                raise MediaUrlBlockedError()
+
+        with pytest.raises(MediaRedirectBlockedError):
+            fetch(first, validate=validate)
+        refused = [r.getMessage() for r in self.caplog.records if "redirect refused" in r.getMessage()]
+        assert refused and all("redirect_target=http://xn--aypal-uye.com/x.png" in m for m in refused), refused
+        messages = [r.getMessage() for r in self.caplog.records if r.name.startswith("anki_mcp_server")]
+        assert not any(raw_host in m for m in messages), messages
+
+    @pytest.mark.parametrize(
+        "host",
+        ["a" * 64 + ".example", "a..example"],
+        ids=["label_over_63", "empty_label"],
+    )
+    def test_host_label_getaddrinfo_cannot_encode_is_malformed(self, host: str) -> None:
+        # requests prepares these, but the IDNA codec getaddrinfo uses raises
+        # UnicodeError: the real validator must never see them.
+        with pytest.raises(MediaUrlMalformedError) as excinfo:
+            fetch(f"http://{host}/x.png", validate=validate_media_url)
+        assert excinfo.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        "host",
+        ["a" * 64 + ".example", "a..example"],
+        ids=["label_over_63", "empty_label"],
+    )
+    def test_redirect_to_a_host_label_getaddrinfo_cannot_encode_is_malformed(self, serve, host: str) -> None:
+        server = serve({"/r": redirect(f"http://{host}/x.png")})
+        with pytest.raises(MediaRedirectMalformedError) as excinfo:
+            fetch(server.url("/r"))
+        assert excinfo.value.__context__ is None
+        assert server.paths() == ["/r"]
+
+    def test_trailing_dot_and_63_character_labels_are_accepted(self) -> None:
+        host = "a" * 63 + ".example."
+        assert prepare_url(f"http://{host}/x.png") == f"http://{host}/x.png"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw_host",
+        ["faß.de", "рaypal.com", "İx.example"],
+        ids=["sharp_s", "cyrillic_er", "dotted_capital_i"],
+    )
+    async def test_logged_host_is_the_host_that_is_sent(self, raw_host: str) -> None:
+        # A validator stuck past the deadline stands in for DNS, so nothing is
+        # resolved; the deadline line logs the URL.
+        url = f"http://{raw_host}/x.png"
+        sent_host = urllib.parse.urlsplit(prepare_url(url)).hostname
+        assert sent_host.startswith("xn--")
+        if raw_host == "faß.de":
+            assert sent_host == "xn--fa-hia.de"
+        if raw_host == "рaypal.com":
+            assert sent_host == "xn--aypal-uye.com"
+
+        release = threading.Event()
+        slots = DownloadSlots()
+        try:
+            with pytest.raises(MediaDownloadTimeoutError):
+                await download(
+                    url, slots,
+                    limits=limits(timeout_seconds=0.2),
+                    validate_url=lambda _url: release.wait(GENEROUS_BOUND),
+                )
+        finally:
+            release.set()
+        assert await wait_until(lambda: slots.in_flight == 0)
+
+        messages = [r.getMessage() for r in self.caplog.records if r.name.startswith("anki_mcp_server")]
+        abandoned = [m for m in messages if "abandoned" in m]
+        assert abandoned and all(f"http://{sent_host}/x.png" in m for m in abandoned), abandoned
+        assert not any(raw_host in m for m in messages), messages
 
     @pytest.mark.asyncio
     async def test_timeout(self, serve) -> None:

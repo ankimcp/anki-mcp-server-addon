@@ -14,7 +14,7 @@ knows about it.
 from __future__ import annotations
 
 import functools
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ....config import Config
 from ....handler_registry import register_handler
@@ -23,7 +23,6 @@ from ....media_download import (
     DownloadedMedia,
     DownloadSlots,
     HttpClientFactory,
-    MediaDownloadError,
     anki_http_client,
     download_media,
     limits_from_config,
@@ -92,7 +91,13 @@ class UrlSourcePrefetch:
     handler runs (so nothing is fetched before they pass), then downloads with
     the configured limits. The handler receives a ``DownloadedMedia`` in place
     of the URL and only writes it. ``slots`` is the process-wide cap on
-    download workers; tests inject their own.
+    download workers; tests inject their own, and their own
+    ``on_teardown_unavailable`` (None: the module's process-wide warning).
+
+    Every HandlerError raised by the download step itself (URL syntax, SSRF
+    validation, the download) carries the sanitized ``filename`` in its
+    context; errors from the checks shared with the other sources are left as
+    the handler would raise them.
     """
 
     def __init__(
@@ -100,9 +105,11 @@ class UrlSourcePrefetch:
         *,
         slots: Optional[DownloadSlots] = None,
         client_factory: HttpClientFactory = anki_http_client,
+        on_teardown_unavailable: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.slots = slots if slots is not None else DownloadSlots()
         self.client_factory = client_factory
+        self.on_teardown_unavailable = on_teardown_unavailable
 
     async def __call__(
         self, arguments: dict[str, Any], call_main_thread: CallMainThread
@@ -115,6 +122,9 @@ class UrlSourcePrefetch:
         filename = validate_store_request(
             arguments["filename"], arguments.get("data"), arguments.get("path"), url, config
         )
+        options: dict[str, Any] = {}
+        if self.on_teardown_unavailable is not None:
+            options["on_teardown_unavailable"] = self.on_teardown_unavailable
         try:
             content = await download_media(
                 url,
@@ -125,8 +135,9 @@ class UrlSourcePrefetch:
                 ),
                 slots=self.slots,
                 client_factory=self.client_factory,
+                **options,
             )
-        except MediaDownloadError as e:
+        except HandlerError as e:
             e.data.setdefault("filename", filename)
             raise
         return {**arguments, "url": DownloadedMedia(content)}

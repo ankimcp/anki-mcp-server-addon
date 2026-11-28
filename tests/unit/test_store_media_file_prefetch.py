@@ -10,6 +10,7 @@ fake ``mw``.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import types
 from typing import Any
@@ -216,6 +217,39 @@ class TestPrefetch:
             "{'url': 'https://example.com/a.png', 'filename': 'img.png'})"
         )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url, expected",
+        [
+            ("ftp://example.com/a.png", "[validation_error] URL scheme 'ftp' is not allowed"),
+            ("http://127.0.0.1\\@example.com/a.png", "[validation_error] Malformed or ambiguous URL"),
+        ],
+        ids=["scheme", "malformed"],
+    )
+    async def test_url_step_errors_carry_the_filename(
+        self, prefetch, install_mw, live_downloads, url: str, expected: str
+    ) -> None:
+        # Raised by download_media before a worker slot is taken; they get
+        # the same filename context as errors from the download itself.
+        install_mw(_fake_mw({}))
+        with pytest.raises(Exception) as excinfo:
+            await prefetch(_args(url=url), _Bridge())
+        text = str(excinfo.value)
+        assert text.startswith(expected), text
+        assert text.endswith("(context: {'filename': 'img.png'})"), text
+
+    @pytest.mark.asyncio
+    async def test_shared_validation_errors_are_unchanged(self, prefetch, install_mw, live_downloads) -> None:
+        # The checks shared with the data/path sources keep their own shape.
+        install_mw(_fake_mw({}))
+        with pytest.raises(Exception) as excinfo:
+            await prefetch(_args(filename="notes.txt", url="https://example.com/a.png"), _Bridge())
+        assert str(excinfo.value) == (
+            "[validation_error] File type not allowed for media import (hint: Only image, "
+            "audio, and video files are allowed. Check the file extension and try again.) "
+            "(context: {'filename': 'notes.txt'})"
+        )
+
 
 class TestThroughTheToolWrapper:
     """The real prefetch chained through ``_make_mcp_tool`` with real downloads."""
@@ -267,6 +301,62 @@ class TestThroughTheToolWrapper:
         assert await wait_until(lambda: live_downloads.in_flight == 0)
         assert bridge.calls == [helper.SETTINGS_HANDLER]
         assert mw.col.media.written == []
+
+
+_QUERY_SECRET = "SEKRET-QUERY-55d0"
+_USER_SECRET = "SEKRET-PASS-2a7e"
+
+
+class TestWrapperLogsCarryNoSecrets:
+    """Through ``_make_mcp_tool``: the prefetch's ``_async_error_handler`` and
+    ``_format_handler_error`` log calls must not leak the URL's secrets."""
+
+    @staticmethod
+    def _secret_url(server: Any, path: str) -> str:
+        return (
+            f"http://alice:{_USER_SECRET}@127.0.0.1:{server.port}{path}"
+            f"?X-Amz-Signature={_QUERY_SECRET}"
+        )
+
+    @staticmethod
+    def _assert_clean(records: list[logging.LogRecord]) -> None:
+        ours = [r for r in records if r.name.startswith("anki_mcp_server")]
+        assert ours, "expected add-on log records"
+        for record in ours:
+            text = record.getMessage() + (record.exc_text or "")
+            assert _QUERY_SECRET not in text, text
+            assert _USER_SECRET not in text, text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/missing.png", "/slow"], ids=["http_error", "timeout"])
+    async def test_failed_download(
+        self, serve, install_mw, live_downloads, tool_wrapper, caplog, path: str
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="anki_mcp_server")
+        server = serve({"/slow": trickle})
+        mw = install_mw(_fake_mw({**_LOOPBACK_CONFIG, "media_download_timeout_seconds": 0.5}))
+
+        with pytest.raises(Exception) as excinfo:
+            await tool_wrapper(_Bridge())(**_args(url=self._secret_url(server, path)))
+
+        assert await wait_until(lambda: live_downloads.in_flight == 0)
+        assert any("Handler error" in r.getMessage() for r in caplog.records)
+        self._assert_clean(caplog.records)
+        assert _USER_SECRET not in str(excinfo.value)
+        assert mw.col.media.written == []
+
+    @pytest.mark.asyncio
+    async def test_successful_download(
+        self, serve, install_mw, live_downloads, tool_wrapper, caplog
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="anki_mcp_server")
+        server = serve({"/img.png": body(b"PNGDATA")})
+        mw = install_mw(_fake_mw(_LOOPBACK_CONFIG))
+
+        await tool_wrapper(_Bridge())(**_args(url=self._secret_url(server, "/img.png")))
+
+        assert mw.col.media.written == [("img.png", b"PNGDATA")]
+        self._assert_clean(caplog.records)
 
 
 class TestMainThreadHandler:
