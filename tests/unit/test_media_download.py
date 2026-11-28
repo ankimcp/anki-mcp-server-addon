@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import http.client
 import json
 import logging
 import socket
@@ -52,6 +53,7 @@ from anki_mcp_server.media_download import (
     download_media,
     limits_from_config,
     prepare_url,
+    prepared_host,
     validate_media_download_limits,
 )
 from anki_mcp_server.media_validators import (
@@ -70,6 +72,7 @@ from .media_servers import (  # noqa: F401 -- serve is a fixture
     chunked_truncated,
     client_factory,
     endless,
+    endless_continue,
     header_trickle,
     huge_declared_length,
     redirect,
@@ -215,6 +218,34 @@ class TestValidatedUrlIsSentUrl:
             fetch("http://faß.de/x.png", validate=recording)
         # IDNA2008 (requests), not the stdlib's IDNA2003 "fass.de".
         assert seen == ["http://xn--fa-hia.de/x.png"]
+
+    @pytest.mark.parametrize(
+        "host, sent",
+        [
+            ("faß.de", "xn--fa-hia.de"),
+            ("nas-büro.local", "xn--nas-bro-r2a.local"),
+            ("NAS-Büro.local.", "xn--nas-bro-r2a.local."),
+            ("xn--nas-bro-r2a.local", "xn--nas-bro-r2a.local"),
+            ("Example.COM", "example.com"),
+        ],
+    )
+    def test_prepared_host_is_the_host_prepare_url_sends(self, host: str, sent: str) -> None:
+        assert prepared_host(host) == sent
+        assert urllib.parse.urlsplit(prepare_url(f"http://{host}/x.png")).hostname == sent
+
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "☃.example", "nas-büro.local:8080", "alice@nas-büro.local", "nas-büro.local/x",
+            "nas büro.local", "nas-b%C3%BCro.local", "[nas-büro.local]", "a..büro", "", None, 5,
+        ],
+        ids=[
+            "invalid_idna", "port", "userinfo", "path", "space", "percent", "brackets",
+            "empty_label", "empty", "none", "not_a_string",
+        ],
+    )
+    def test_prepared_host_refuses_anything_but_a_bare_host(self, host: object) -> None:
+        assert prepared_host(host) is None
 
     @pytest.mark.parametrize(
         "template",
@@ -572,6 +603,104 @@ class TestAbandonedWorkers:
         with pytest.raises(RuntimeError, match="can't start new thread"):
             await download("http://127.0.0.1/img.png", slots)
         assert slots.in_flight == 0
+
+
+def _interim_response_cap() -> Any:
+    """``http.client``'s cap on 100 Continue responses (CPython 3.13.15+ and
+    3.14.7+), or None where ``begin()`` reads any number of them."""
+    cap = getattr(http.client, "_MAXINTERIMRESPONSES", None)
+    return cap if isinstance(cap, int) and not isinstance(cap, bool) else None
+
+
+_INTERIM_RESPONSE_CAP = _interim_response_cap()
+
+_INTERNALS_CHANGED = (
+    "the HTTP library internals the teardown hook relies on changed "
+    "(see media_download._track_connections)"
+)
+
+
+class TestTeardownHookGuard:
+    """Goes red when an Anki, requests or urllib3 release changes what the
+    teardown hook (``media_download._track_connections``) hooks into.
+
+    Production only logs one warning and downloads without teardown in that
+    case, so these tests are what notices it. They use the client under test
+    (the real ``anki.httpclient.HttpClient`` with
+    ``ANKIMCP_TEST_ANKI_HTTPCLIENT=1``), never a stand-in adapter.
+    """
+
+    def test_hook_attaches_to_every_adapter_of_the_real_client(self) -> None:
+        client = client_factory()
+        try:
+            adapters = dict(client.session.adapters)
+            assert {"http://", "https://"} <= set(adapters), adapters
+            stock = {
+                prefix: dict(adapter.poolmanager.pool_classes_by_scheme)
+                for prefix, adapter in adapters.items()
+            }
+            problems: list[str] = []
+            media_download._track_connections(client, media_download._Teardown(), problems.append)
+            assert problems == [], f"{_INTERNALS_CHANGED}: {problems}"
+
+            for prefix, adapter in adapters.items():
+                assert "proxy_manager_for" in vars(adapter), f"{_INTERNALS_CHANGED}: {prefix}"
+                managers = {
+                    "pool manager": adapter.poolmanager,
+                    # The hook installed for proxy managers requests creates later.
+                    "proxy manager": adapter.proxy_manager_for("http://proxy.invalid:3128"),
+                }
+                for label, manager in managers.items():
+                    classes = manager.pool_classes_by_scheme
+                    assert {"http", "https"} <= set(classes), f"{_INTERNALS_CHANGED}: {prefix} {label}"
+                    for scheme, pool_cls in classes.items():
+                        where = f"{prefix} {label} {scheme}: {pool_cls.__name__}"
+                        assert pool_cls.__name__.startswith("_Tracked"), f"{_INTERNALS_CHANGED}: {where}"
+                        assert pool_cls.ConnectionCls.__name__.startswith("_Tracked"), (
+                            f"{_INTERNALS_CHANGED}: {where}"
+                        )
+                for scheme, pool_cls in adapter.poolmanager.pool_classes_by_scheme.items():
+                    # A subclass of the class the adapter already used: its TLS
+                    # setup and any custom pool class stay in effect.
+                    assert issubclass(pool_cls, stock[prefix][scheme]), (
+                        f"{_INTERNALS_CHANGED}: {prefix} {scheme}: {pool_cls.__name__}"
+                    )
+            assert problems == [], f"{_INTERNALS_CHANGED}: {problems}"
+            assert not media_download._TEARDOWN_UNAVAILABLE._done, _INTERNALS_CHANGED
+        finally:
+            client.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "route", [header_trickle, endless_continue], ids=["header_trickle", "endless_100_continue"]
+    )
+    async def test_teardown_ends_a_worker_the_server_never_releases(self, serve, route) -> None:
+        # Without a working hook neither worker ever ends on its own (data
+        # keeps arriving, so no socket timeout fires); the server only stops
+        # when the fixture shuts it down, which also frees a stuck worker if
+        # this test fails. From CPython 3.13.15 and 3.14.7 on, http.client
+        # itself gives up after _MAXINTERIMRESPONSES (100) 100 Continue
+        # responses, so there the 100 Continue case would pass without the hook.
+        if route is endless_continue and _INTERIM_RESPONSE_CAP is not None:
+            pytest.skip(
+                f"this Python's http.client gives up by itself after {_INTERIM_RESPONSE_CAP} "
+                f"'100 Continue' responses (_MAXINTERIMRESPONSES), so this case cannot show "
+                f"whether teardown works; the header_trickle case is the guard here"
+            )
+        server = serve({"/slow": route})
+        slots = DownloadSlots()
+        warned: list[str] = []
+        # The deadline, not an early library error, must end the wait.
+        with pytest.raises(MediaDownloadTimeoutError):
+            await download(
+                server.url("/slow"), slots,
+                limits=limits(timeout_seconds=0.5), on_teardown_unavailable=warned.append,
+            )
+        assert warned == [], f"{_INTERNALS_CHANGED}: {warned}"
+        assert await wait_until(lambda: slots.in_flight == 0), (
+            f"abandoned worker still running while the server keeps sending: {_INTERNALS_CHANGED}"
+        )
+        assert not server.stop.is_set()
 
 
 class _OpaqueAdapter(requests.adapters.BaseAdapter):

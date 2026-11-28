@@ -11,20 +11,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import sys
 import types
 from typing import Any
 
 import pytest
 
+from anki_mcp_server import media_validators
 from anki_mcp_server.handler_registry import execute
 from anki_mcp_server.media_download import (
     DownloadedMedia,
     DownloadLimits,
     DownloadSlots,
     MediaDownloadError,
+    prepare_url,
 )
-from anki_mcp_server.media_validators import validate_media_url
+from anki_mcp_server.media_validators import MediaUrlBlockedError, validate_media_url
 from anki_mcp_server.queue_bridge import BridgeError
 
 from .media_servers import (  # noqa: F401 -- serve is a fixture
@@ -249,6 +252,101 @@ class TestPrefetch:
             "audio, and video files are allowed. Check the file extension and try again.) "
             "(context: {'filename': 'notes.txt'})"
         )
+
+
+_NAS_PUNYCODE = "xn--nas-bro-r2a.local"
+
+
+class TestAllowedHosts:
+    """``media_allowed_hosts`` as the URL step hands it to the real validator,
+    checked against URLs prepared as the worker prepares them. Every name
+    resolves to the private 10.0.0.5, so only an allow-list match passes."""
+
+    @pytest.fixture(autouse=True)
+    def _private_dns(self, monkeypatch) -> None:
+        def resolve(host: str, *args: Any, **kwargs: Any) -> list[Any]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.5", 0))]
+
+        monkeypatch.setattr(media_validators.socket, "getaddrinfo", resolve)
+
+    @pytest.fixture
+    def validator(self, prefetch, downloads, install_mw) -> Any:
+        async def build(hosts: Any) -> Any:
+            install_mw(_fake_mw({"media_allowed_hosts": hosts}))
+            await prefetch(_args(url="https://example.com/a.png"), _Bridge())
+            return downloads[-1]["validate_url"]
+
+        return build
+
+    @staticmethod
+    def _allows(validate: Any, url: str) -> bool:
+        try:
+            validate(prepare_url(url))
+        except MediaUrlBlockedError:
+            return False
+        return True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "entry, url, allowed",
+        [
+            ("nas-büro.local", "http://nas-büro.local/x.png", True),
+            ("nas-büro.local", f"http://{_NAS_PUNYCODE}/x.png", True),
+            (_NAS_PUNYCODE, "http://nas-büro.local/x.png", True),
+            ("NAS-Büro.local", "http://nas-BÜRO.local/x.png", True),
+            ("faß.de", "http://faß.de/x.png", True),
+            ("faß.de", "http://fass.de/x.png", False),
+            ("nas-büro.local", "http://nas-bäro.local/x.png", False),
+            ("nas-büro.local", "http://büro.local/x.png", False),
+        ],
+        ids=[
+            "unicode_entry_unicode_url", "unicode_entry_punycode_url", "punycode_entry_unicode_url",
+            "unicode_case", "sharp_s", "sharp_s_is_not_ss", "other_idn_host", "other_idn_suffix",
+        ],
+    )
+    async def test_international_entries(self, validator, entry: str, url: str, allowed: bool) -> None:
+        assert self._allows(await validator([entry]), url) is allowed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "entry, url, allowed",
+        [
+            ("nas.local", "http://nas.local/x.png", True),
+            ("NAS.Local", "http://nas.LOCAL/x.png", True),
+            ("nas.local", "http://nas.local./x.png", False),
+            ("nas.local.", "http://nas.local./x.png", True),
+            ("nas.local", "http://other.local/x.png", False),
+            ("10.0.0.5", "http://any.example/x.png", True),
+            ("10.0.0.6", "http://any.example/x.png", False),
+        ],
+        ids=[
+            "exact", "case", "trailing_dot_differs", "trailing_dot", "other_host",
+            "resolved_ip", "other_ip",
+        ],
+    )
+    async def test_ascii_and_ip_entries_are_unchanged(self, validator, entry: str, url: str, allowed: bool) -> None:
+        validate = await validator([entry])
+        assert validate.keywords == {"allowed_hosts": [entry]}
+        assert self._allows(validate, url) is allowed
+
+    @pytest.mark.asyncio
+    async def test_entries_that_cannot_be_prepared_add_nothing(self, validator) -> None:
+        entries = ["☃.example", "nas-büro.local:8080", "alice@nas-büro.local", "nas büro.local"]
+        validate = await validator(entries)
+        assert validate.keywords == {"allowed_hosts": entries}
+        assert not self._allows(validate, f"http://{_NAS_PUNYCODE}/x.png")
+
+    @pytest.mark.asyncio
+    async def test_unicode_entry_adds_its_sent_name(self, validator) -> None:
+        validate = await validator(["nas.local", "nas-büro.local"])
+        assert validate.keywords == {"allowed_hosts": ["nas.local", "nas-büro.local", _NAS_PUNYCODE]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("hosts", [[], None])
+    async def test_no_entries(self, validator, hosts: Any) -> None:
+        validate = await validator(hosts)
+        assert validate.keywords == {"allowed_hosts": None}
+        assert not self._allows(validate, "http://nas.local/x.png")
 
 
 class TestThroughTheToolWrapper:

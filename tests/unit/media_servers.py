@@ -198,6 +198,13 @@ def header_trickle(h: BaseHTTPRequestHandler, srv: Server) -> None:
         h.wfile.write(b"a")
 
 
+def endless_continue(h: BaseHTTPRequestHandler, srv: Server) -> None:
+    """Interim ``100 Continue`` responses at full speed, never a final one."""
+    burst = b"HTTP/1.1 100 Continue\r\n\r\n" * 64
+    while not srv.stop.is_set():
+        h.wfile.write(burst)
+
+
 def slow_first_byte(h: BaseHTTPRequestHandler, srv: Server) -> None:
     srv.stop.wait(SERVER_HOLD)
 

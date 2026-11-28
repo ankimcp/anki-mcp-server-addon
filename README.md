@@ -511,7 +511,7 @@ Optional hardening via config:
 - `media_max_download_mb` — largest file a URL import may download, in MB (default 50)
 - `media_download_timeout_seconds` — total time a URL import may take, including redirects (default 20). Values near or above 25 can outlast the tunnel's 25-second response timeout: the remote client then sees the call fail although the file may still be stored.
 
-Only uncompressed downloads are accepted, and at most 4 URL downloads run at once. URLs that different parsers could read differently (spaces or control characters, a backslash or percent-encoding in the host, an IPv6 zone id, a host name that is not valid IDNA) are refused as "Malformed or ambiguous URL"; pass a plain `http(s)://` URL. An internationalized host name in `media_allowed_hosts` must be written in its `xn--` (punycode) form, since URLs are checked exactly as they are sent.
+Only uncompressed downloads are accepted, and at most 4 URL downloads run at once. URLs that different parsers could read differently (spaces or control characters, a backslash or percent-encoding in the host, an IPv6 zone id, a host name that is not valid IDNA) are refused as "Malformed or ambiguous URL"; pass a plain `http(s)://` URL. An internationalized host name in `media_allowed_hosts` works in either spelling (`nas-büro.local` or `xn--nas-bro-r2a.local`): entries are matched against the name the add-on connects to, however the URL spells it.
 
 ## Available Tools
 

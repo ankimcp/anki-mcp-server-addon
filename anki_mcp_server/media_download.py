@@ -28,16 +28,33 @@ around it:
 - When the asyncio side gives up (deadline or cancellation) it tears the
   download down: every socket the download opened is shut down, which wakes a
   worker blocked in a read even while a server trickles header or chunk-size
-  bytes. What teardown cannot interrupt is a DNS lookup (the validator's, or
-  the one inside connect) or a connect/TLS handshake already in progress; those
-  end on their own (the OS resolver timeout, the socket timeout). Connect
-  tries each address the host resolves to in turn, each bounded by the socket
-  timeout, so a host with N unreachable addresses can hold its worker for N
-  socket timeouts. Teardown relies on urllib3 internals; where they are not
-  as expected it is skipped (one warning per process, see below) and
-  abandoned workers end at their socket timeout and deadline checks instead.
+  bytes, or keeps sending interim ``100 Continue`` responses. What teardown
+  cannot interrupt is a DNS lookup (the validator's, or the one inside
+  connect) or a connect/TLS handshake already in progress; those end on their
+  own (the OS resolver timeout, the socket timeout). Connect tries each
+  address the host resolves to in turn, each bounded by the socket timeout,
+  so a host with N unreachable addresses can hold its worker for N socket
+  timeouts. Teardown relies on urllib3 internals; where they are not as
+  expected it is skipped (one warning per process, see below).
+- Without teardown (only after that warning), a worker abandoned while the
+  server is still sending its response headers (or, for a chunked body, a
+  chunk-size line or the trailer lines after the last chunk) has no upper
+  bound on its lifetime: the socket timeout only fires when no data arrives,
+  and http.client before CPython 3.13.15 and 3.14.7 (Anki 25.09.5 ships
+  3.13.5) reads any number of ``100 Continue`` responses and trailer lines;
+  from those releases on it stops after 100 of each. A server that trickles
+  those bytes, or (on an earlier Python) keeps sending ``100 Continue``
+  responses or trailer lines, holds the worker and its slot until the server
+  stops or Anki restarts; in the 100 Continue case the worker keeps
+  receiving at full speed, using bandwidth and some CPU. Memory stays bounded
+  (http.client discards what it skips), the client has already had its
+  timeout error, and nothing is written. Other abandoned workers end at their
+  next deadline check or socket timeout.
 - At most ``MAX_CONCURRENT_DOWNLOADS`` workers exist at once, abandoned ones
-  that have not exited yet included; a download beyond that is refused.
+  that have not exited yet included; a download beyond that is refused. While
+  all of them are held, every further URL download is refused as busy until
+  one ends (or Anki restarts); ``data``/``path`` sources and other tools are
+  unaffected.
 - Logs never carry a query string, fragment or credentials: http(s) URLs are
   logged as ``scheme://host[:port]/path`` with every non-printable character
   escaped; a non-http(s) URL, or one whose authority cannot be read
@@ -376,8 +393,8 @@ class WarnOnce:
 # says it all. Tests inject their own instance.
 _TEARDOWN_UNAVAILABLE = WarnOnce(
     "Media download teardown unavailable (HTTP library internals differ: %s); "
-    "abandoned downloads end at their socket timeout and deadline checks "
-    "instead"
+    "abandoned downloads are not interrupted: they end at their next deadline "
+    "check or socket timeout, or when the server stops sending"
 )
 
 
@@ -564,19 +581,12 @@ def prepare_url(url: str) -> str:
         logger.warning("Media URL refused (ambiguous authority): %s", _log_url(url))
         raise MediaUrlMalformedError()
 
-    from requests.models import PreparedRequest
-
-    def prepare_once(value: str) -> str:
-        prepared = PreparedRequest()
-        prepared.prepare_url(value, None)
-        return prepared.url
-
     failure: Optional[str] = None
     first = settled = check = ""
     try:
-        first = prepare_once(url)
-        settled = prepare_once(first)
-        check = prepare_once(settled)
+        first = _prepare_once(url)
+        settled = _prepare_once(first)
+        check = _prepare_once(settled)
     except Exception as exc:
         failure = type(exc).__name__
     if failure is not None:
@@ -596,6 +606,42 @@ def prepare_url(url: str) -> str:
         logger.warning("Media URL refused (empty or over-long host label): %s", _log_url(settled))
         raise MediaUrlMalformedError()
     return settled
+
+
+def _prepare_once(url: str) -> str:
+    from requests.models import PreparedRequest
+
+    prepared = PreparedRequest()
+    prepared.prepare_url(url, None)
+    return prepared.url
+
+
+# Characters that would end the host or put something else in front of it.
+_NOT_IN_A_HOST = ("/", "?", "#", "@", ":", "[", "]", *_AMBIGUOUS_AUTHORITY_CHARS)
+
+
+def prepared_host(host: object) -> Optional[str]:
+    """The host name ``prepare_url`` sends for a URL whose host is written
+    ``host`` (``nas-büro.local`` -> ``xn--nas-bro-r2a.local``), or None.
+
+    One requests preparation of ``http://<host>/`` is enough: ``prepare_url``
+    refuses a URL whose host changes in a later one. None when ``host`` is
+    not a bare host name (a port, userinfo, brackets, ...), cannot be
+    prepared, or would be refused as malformed. Pure; never raises, logs
+    nothing.
+    """
+    if not isinstance(host, str) or not host or _WHITESPACE_OR_CONTROL_RE.search(host):
+        return None
+    if any(char in host for char in _NOT_IN_A_HOST):
+        return None
+    try:
+        prepared = _prepare_once(f"http://{host}/")
+        sent = urllib.parse.urlsplit(prepared).hostname
+    except Exception:
+        return None
+    if not sent or prepared != f"http://{sent}/" or not _host_labels_ok(sent):
+        return None
+    return sent
 
 
 def _host_labels_ok(host: str) -> bool:

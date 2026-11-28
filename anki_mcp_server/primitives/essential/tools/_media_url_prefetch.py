@@ -14,6 +14,7 @@ knows about it.
 from __future__ import annotations
 
 import functools
+import ipaddress
 from typing import Any, Callable, Optional
 
 from ....config import Config
@@ -26,6 +27,7 @@ from ....media_download import (
     anki_http_client,
     download_media,
     limits_from_config,
+    prepared_host,
 )
 from ....media_validators import (
     sanitize_media_filename,
@@ -84,6 +86,36 @@ def validate_store_request(
     return filename
 
 
+def allowed_hosts_as_sent(entries: object) -> Optional[list[Any]]:
+    """``media_allowed_hosts`` in the form ``validate_media_url`` compares.
+
+    The validator sees each URL as it is sent, so an international host
+    arrives in its ``xn--`` form. Every entry is kept as written; an entry
+    with non-ASCII characters also gets the name a URL naming it is sent as
+    (``media_download.prepared_host``), so ``nas-büro.local`` and
+    ``xn--nas-bro-r2a.local`` both match that host however the URL spells
+    it. An entry that cannot be prepared, or that would only be sent as an IP
+    address, adds nothing.
+    """
+    if not isinstance(entries, list):
+        return entries or None
+    hosts = list(entries)
+    for entry in entries:
+        if isinstance(entry, str) and not entry.isascii():
+            sent = prepared_host(entry)
+            if sent is not None and not _is_ip_address(sent) and sent not in hosts:
+                hosts.append(sent)
+    return hosts or None
+
+
+def _is_ip_address(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
 class UrlSourcePrefetch:
     """``@Tool`` prefetch step: download a ``url`` source off the main thread.
 
@@ -131,7 +163,7 @@ class UrlSourcePrefetch:
                 limits=limits_from_config(config),
                 validate_url=functools.partial(
                     validate_media_url,
-                    allowed_hosts=config.media_allowed_hosts or None,
+                    allowed_hosts=allowed_hosts_as_sent(config.media_allowed_hosts),
                 ),
                 slots=self.slots,
                 client_factory=self.client_factory,
