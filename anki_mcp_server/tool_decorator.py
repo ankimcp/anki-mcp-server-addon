@@ -1,4 +1,4 @@
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Awaitable, Callable, NamedTuple, Optional
 from functools import wraps
 import inspect
 import logging
@@ -8,6 +8,7 @@ from mcp.types import ToolAnnotations
 from .handler_registry import register_handler
 from .handler_wrappers import (
     HandlerError,
+    _async_error_handler,
     _error_handler,
     _require_col,
     _get_mw,
@@ -20,6 +21,11 @@ logger = logging.getLogger(__name__)
 # Global registry storing all tools registered via @Tool decorator
 # Key: tool name, Value: metadata dict (see `_register`)
 _registry: dict[str, dict[str, Any]] = {}
+
+# Bridge callable handed to tool wrappers: (tool_name, arguments) -> result.
+CallMainThread = Callable[[str, dict[str, Any]], Awaitable[Any]]
+# @Tool(prefetch=...): (arguments, call_main_thread) -> handler arguments.
+Prefetch = Callable[[dict[str, Any], CallMainThread], Awaitable[dict[str, Any]]]
 
 
 # ------------------------------------------------------------------------------
@@ -69,6 +75,15 @@ _registry: dict[str, dict[str, Any]] = {}
 #     destructive, this does not require write=True -- it's for tools that
 #     are opt-in for reasons other than being dangerous (e.g. new/experimental
 #     surface area). Same allow-list syntax as enabled_destructive_tools.
+#   - prefetch: Optional async callable run on the asyncio side (background
+#     thread) before the main-thread hop, for blocking I/O that must not run
+#     on the Qt thread (e.g. store_media_file's URL download). Called as
+#     ``await prefetch(arguments, call_main_thread)`` with the validated tool
+#     arguments; returns the arguments the main-thread handler receives. It
+#     may hop to the main thread itself through call_main_thread (it must
+#     never touch mw/mw.col directly). A HandlerError raised in it is reported
+#     to the client exactly like one from the handler, and the handler is not
+#     called.
 #
 # destructive vs destructive_hint: these are separate concepts and must not
 # be conflated. destructive=True is an operator-facing visibility gate (hidden
@@ -84,7 +99,8 @@ _registry: dict[str, dict[str, Any]] = {}
 #   2. Wraps with _require_col if require_col=True (collection check)
 #   3. Wraps with _error_handler (catches exceptions, returns JSON)
 #   4. Registers handler for main-thread dispatch
-#   5. Stores in _registry for later MCP registration
+#   5. Stores in _registry for later MCP registration (with prefetch, if
+#      given, wrapped in _async_error_handler)
 # ------------------------------------------------------------------------------
 class Tool:
     def __init__(
@@ -102,6 +118,7 @@ class Tool:
         destructive_hint: Optional[bool] = None,
         idempotent_hint: Optional[bool] = None,
         open_world_hint: bool = False,
+        prefetch: Optional[Prefetch] = None,
     ):
         if not isinstance(title, str) or not title.strip():
             raise ValueError(
@@ -131,6 +148,14 @@ class Tool:
                 f"Tool '{name}': destructive=True contradicts "
                 f"destructive_hint=False"
             )
+        if prefetch is not None and not (
+            inspect.iscoroutinefunction(prefetch)
+            or inspect.iscoroutinefunction(getattr(prefetch, "__call__", None))
+        ):
+            raise ValueError(
+                f"Tool '{name}': prefetch must be an async function or an "
+                f"object with an async __call__ (it runs on the asyncio event loop)"
+            )
         self.name = name
         self.description = description
         self.title = title
@@ -146,6 +171,7 @@ class Tool:
         self.require_col = require_col
         self.destructive = destructive
         self.opt_in = opt_in
+        self.prefetch = prefetch
 
         # Support both @Tool(...) decorator and Tool(..., handler=fn) direct call
         if handler is not None:
@@ -183,7 +209,8 @@ class Tool:
         # Store for MCP tool creation later
         # "title"/"write"/"destructive_hint"/"idempotent_hint"/"open_world_hint"
         # become the MCP ToolAnnotations; "destructive" gates registration behind
-        # enabled_destructive_tools.
+        # enabled_destructive_tools. "prefetch" is the error-wrapped async step
+        # _make_mcp_tool runs before the main-thread hop (None if unset).
         _registry[self.name] = {
             "name": self.name,
             "description": self.description,
@@ -195,6 +222,11 @@ class Tool:
             "destructive_hint": self.destructive_hint,
             "idempotent_hint": self.idempotent_hint,
             "open_world_hint": self.open_world_hint,
+            "prefetch": (
+                _async_error_handler(self.prefetch)
+                if self.prefetch is not None
+                else None
+            ),
         }
 
 
@@ -642,8 +674,9 @@ def _build_tool_annotations(meta: dict[str, Any]) -> ToolAnnotations:
 # ------------------------------------------------------------------------------
 # Creates an async function that:
 #   1. Receives kwargs from MCP client
-#   2. Calls call_main_thread() to dispatch to Qt main thread
-#   3. Returns result back to MCP client
+#   2. Runs the tool's prefetch step, if any, which returns the kwargs to send
+#   3. Calls call_main_thread() to dispatch to Qt main thread
+#   4. Returns result back to MCP client
 #
 # The wrapper copies the original function's signature so MCP can
 # generate the correct JSON schema for tool parameters.
@@ -659,8 +692,11 @@ def _make_mcp_tool(
 ) -> None:
     original = meta["original"]
     tool_name = name  # Capture in closure for async wrapper
+    prefetch = meta.get("prefetch")
 
     async def wrapper(**kwargs: Any) -> Any:
+        if prefetch is not None:
+            kwargs = await prefetch(kwargs, call_main_thread)
         return await call_main_thread(tool_name, kwargs)
 
     # Copy metadata for MCP introspection

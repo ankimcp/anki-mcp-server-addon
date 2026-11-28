@@ -236,10 +236,14 @@ def validate_media_url(
         this check and a private IP for the actual fetch. This is an inherent
         limitation when the validator cannot control the downstream HTTP client.
 
-    Also note: urllib.request.urlopen follows HTTP redirects by default.
-    An attacker can host a public URL that 302-redirects to a private IP.
-    The initial URL passes validation but the redirect target is not checked.
-    This is a known limitation shared with the Node.js CLI implementation.
+    The host checked is ``urllib.parse``'s reading of *url*. Other URL parsers
+    can read a different host from the same string (a backslash in the
+    authority, IDNA2003 vs IDNA2008, a percent-encoded host), so a caller
+    whose HTTP client parses URLs differently must pass the URL in the form
+    that client will send. ``media_download`` does: it normalises each URL
+    the way requests prepares it (refusing ambiguous ones outright) and
+    validates and sends that prepared URL, for the initial URL and for every
+    redirect target before following it.
     """
     # 1. Parse.
     try:

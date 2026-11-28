@@ -8,6 +8,8 @@ services:
       - ./config.json:/app/config.json:ro
       # Custom entrypoint
       - ./entrypoint.sh:/app/entrypoint.sh:ro
+      # HTTP fixture server for the URL-download E2E tests (started by entrypoint.sh)
+      - ./media_fixture_server.py:/app/media_fixture_server.py:ro
     ports:
       - "3141:3141"   # MCP Server
       - "5900:5900"   # VNC (for debugging)

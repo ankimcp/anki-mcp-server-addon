@@ -8,6 +8,8 @@ services:
       - ./config-filtered.json:/app/config.json:ro
       # Custom entrypoint (shared)
       - ./entrypoint.sh:/app/entrypoint.sh:ro
+      # HTTP fixture server (shared entrypoint starts it; unused by this suite)
+      - ./media_fixture_server.py:/app/media_fixture_server.py:ro
     ports:
       - "3142:3141"   # MCP Server (host 3142 -> container 3141)
       - "5901:5900"   # VNC (for debugging, offset to avoid conflict)
