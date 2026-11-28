@@ -7,6 +7,7 @@ from .....tool_decorator import Tool
 from .....handler_wrappers import get_col
 from .....schema_state import FULL_SYNC_FLAG_DOC, attach_full_sync_flag
 
+from .._notetype_name_helpers import FIELD_NAME_RULES_DOC
 from .actions.rename import rename_field_impl
 
 # Unlike add/remove/reposition, a rename does NOT dirty the schema: rslib only
@@ -20,6 +21,8 @@ from .actions.rename import rename_field_impl
     "model_field_rename",
     "Rename a field of a note type, keeping its content. Anki rewrites references "
     "to the field in the card templates to the new name. "
+    + FIELD_NAME_RULES_DOC
+    + " Returns the stored new_field_name and fields list. "
     "Renaming does not itself modify the schema. "
     + FULL_SYNC_FLAG_DOC
     + " This tool reports true only if the collection was already dirty.",

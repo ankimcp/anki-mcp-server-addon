@@ -3,6 +3,7 @@ from typing import Any, Optional
 
 from ......handler_wrappers import HandlerError, get_col
 from ..._model_helpers import get_model_copy_or_raise
+from ..._notetype_name_helpers import validate_field_name, validate_field_name_free
 from ._helpers import FULL_SYNC_WARNING, field_names
 
 
@@ -10,37 +11,15 @@ def add_field_impl(model_name: str, field_name: str, index: Optional[int] = None
     col = get_col()
 
     model = get_model_copy_or_raise(col, model_name)
+    # The lookup ignores case, so report the note type's stored spelling.
+    stored_model_name = model["name"]
     existing = field_names(model)
 
-    name = field_name.strip()
-    if not name:
-        raise HandlerError(
-            "Field name must not be empty",
-            hint="Provide a non-empty field name",
-            model_name=model_name,
-        )
-
     # --- Pre-flight validation (before touching the backend) ---
-    # Reject exact duplicates and case-insensitive collisions up front; otherwise Anki
-    # would silently rename/de-duplicate the field to keep names unique, producing a
-    # name the caller did not ask for.
-    lowered = {n.lower() for n in existing}
-    if name in existing:
-        raise HandlerError(
-            f'Field "{name}" already exists in model "{model_name}"',
-            hint="Choose a different field name, or use model_field_rename to change an existing field",
-            model_name=model_name,
-            field_name=name,
-            available=existing,
-        )
-    if name.lower() in lowered:
-        raise HandlerError(
-            f'Field name "{name}" collides with an existing field (case-insensitive) in model "{model_name}"',
-            hint="Anki treats field names case-insensitively for uniqueness. Choose a distinct name.",
-            model_name=model_name,
-            field_name=name,
-            available=existing,
-        )
+    # Anki would otherwise store a cleaned or "+"-suffixed name the caller
+    # did not ask for.
+    name = validate_field_name(field_name, model_name=stored_model_name)
+    validate_field_name_free(name, existing, stored_model_name)
 
     # index is an insertion point: 0..len inclusive (len == append at the end).
     if index is not None and not (0 <= index <= len(existing)):
@@ -48,7 +27,7 @@ def add_field_impl(model_name: str, field_name: str, index: Optional[int] = None
             f"index {index} is out of range",
             hint=f"index must be between 0 and {len(existing)} (inclusive) to add a field; "
                  "omit it to append at the end",
-            model_name=model_name,
+            model_name=stored_model_name,
             field_count=len(existing),
             available=existing,
         )
@@ -63,10 +42,14 @@ def add_field_impl(model_name: str, field_name: str, index: Optional[int] = None
 
     col.models.update_dict(model)
 
+    # update_dict() does not re-read, so `model` still holds what was sent.
+    stored_fields = field_names(col.models.get(model["id"]))
+    stored_name = stored_fields[len(existing) if index is None else index]
+
     return {
-        "model_name": model_name,
-        "field_name": name,
-        "fields": field_names(model),
-        "message": f'Added field "{name}" to model "{model_name}"',
+        "model_name": stored_model_name,
+        "field_name": stored_name,
+        "fields": stored_fields,
+        "message": f'Added field "{stored_name}" to model "{stored_model_name}"',
         "warning": FULL_SYNC_WARNING,
     }

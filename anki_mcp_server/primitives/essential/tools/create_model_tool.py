@@ -6,6 +6,15 @@ from pydantic import Field
 from ....tool_decorator import Tool
 from ....handler_wrappers import HandlerError, get_col
 from ....schema_state import FULL_SYNC_FLAG_DOC, attach_full_sync_flag
+from ._notetype_name_helpers import (
+    FIELD_NAME_RULES_DOC,
+    NOTETYPE_NAME_RULES_DOC,
+    NameKind,
+    validate_field_name,
+    validate_notetype_name,
+    validate_template_name,
+    validate_unique_names,
+)
 
 # Covers every reason rslib's check_templates refuses a new note type: unknown
 # field, unbalanced conditional (parse error), front with no field, duplicate
@@ -34,7 +43,10 @@ def _clean_anki_message(message: str) -> str:
 @Tool(
     "create_model",
     "Create a new note type (model) in Anki with custom fields, card templates, and styling. Useful for creating specialized models like RTL (Right-to-Left) language models for Hebrew, Arabic, etc. Each model defines the structure of notes and how cards are generated from them. "
-    "Returns model_id, fields list, and template_count.\n\n"
+    + FIELD_NAME_RULES_DOC
+    + " "
+    + NOTETYPE_NAME_RULES_DOC
+    + " Returns model_id, the stored model_name and fields list, and template_count.\n\n"
     + FULL_SYNC_FLAG_DOC
     + " Creating a note type does not itself modify the schema, so this is "
       "typically false unless the collection was already dirty.",
@@ -53,8 +65,7 @@ def create_model(
 
     col = get_col()
 
-    if not model_name or not model_name.strip():
-        raise HandlerError("Model name cannot be empty")
+    model_name = validate_notetype_name(model_name)
 
     if not in_order_fields or len(in_order_fields) == 0:
         raise HandlerError("At least one field is required")
@@ -62,17 +73,21 @@ def create_model(
     if not card_templates or len(card_templates) == 0:
         raise HandlerError("At least one card template is required")
 
+    # Same case-insensitive lookup Anki uses before renaming a clashing note type.
     existing_model = col.models.by_name(model_name)
     if existing_model is not None:
         raise HandlerError(
             f'Model "{model_name}" already exists',
-            hint="A model with this name already exists. Use a different name or use model_names tool to see existing models.",
+            hint=(
+                f'A model named "{existing_model["name"]}" already exists, and note '
+                "type names are compared case-insensitively. Use a different name "
+                "or use model_names tool to see existing models."
+            ),
             model_name=model_name,
         )
 
-    for field_name in in_order_fields:
-        if not field_name or not field_name.strip():
-            raise HandlerError("Field names cannot be empty")
+    field_names = [validate_field_name(name, model_name=model_name) for name in in_order_fields]
+    validate_unique_names(field_names, NameKind.FIELD, model_name=model_name)
 
     for i, template in enumerate(card_templates):
         if "Name" not in template or not template["Name"]:
@@ -81,6 +96,12 @@ def create_model(
             raise HandlerError(f"Template {i} ('{template.get('Name', 'unnamed')}') missing required 'Front' field")
         if "Back" not in template or not template["Back"]:
             raise HandlerError(f"Template {i} ('{template.get('Name', 'unnamed')}') missing required 'Back' field")
+
+    template_names = [
+        validate_template_name(template["Name"], model_name=model_name)
+        for template in card_templates
+    ]
+    validate_unique_names(template_names, NameKind.TEMPLATE, model_name=model_name)
 
     mm = col.models
 
@@ -102,15 +123,15 @@ def create_model(
     for field in model["flds"][:]:
         mm.remove_field(model, field)
 
-    for field_name in in_order_fields:
+    for field_name in field_names:
         field = mm.new_field(field_name)
         mm.add_field(model, field)
 
     for template in model["tmpls"][:]:
         mm.remove_template(model, template)
 
-    for template_dict in card_templates:
-        template = mm.new_template(template_dict["Name"])
+    for template_name, template_dict in zip(template_names, card_templates):
+        template = mm.new_template(template_name)
         template["qfmt"] = template_dict["Front"]
         template["afmt"] = template_dict["Back"]
         mm.add_template(model, template)
@@ -134,18 +155,21 @@ def create_model(
             model_name=model_name,
         ) from exc
 
-    model_id = model.get("id")
+    # add() re-reads the stored notetype into `model` (_mutate_after_write), so
+    # these are the names Anki actually stored.
+    stored_name = model["name"]
+    stored_fields = [field["name"] for field in model["flds"]]
 
     response: dict[str, Any] = {
-        "model_name": model_name,
-        "model_id": model_id,
-        "fields": in_order_fields,
-        "template_count": len(card_templates),
+        "model_name": stored_name,
+        "model_id": model.get("id"),
+        "fields": stored_fields,
+        "template_count": len(model["tmpls"]),
         "has_css": bool(css),
         "is_cloze": is_cloze,
         "message": (
-            f'Successfully created model "{model_name}" with '
-            f'{len(in_order_fields)} fields and {len(card_templates)} template(s)'
+            f'Successfully created model "{stored_name}" with '
+            f'{len(stored_fields)} fields and {len(model["tmpls"])} template(s)'
         ),
     }
 

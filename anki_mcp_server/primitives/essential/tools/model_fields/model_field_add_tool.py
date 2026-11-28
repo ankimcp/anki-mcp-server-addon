@@ -7,6 +7,7 @@ from .....tool_decorator import Tool
 from .....handler_wrappers import get_col
 from .....schema_state import FULL_SYNC_FLAG_DOC, attach_full_sync_flag
 
+from .._notetype_name_helpers import FIELD_NAME_RULES_DOC
 from .actions._helpers import SCHEMA_SENTENCE
 from .actions.add import add_field_impl
 
@@ -19,6 +20,8 @@ from .actions.add import add_field_impl
     "model_field_add",
     "Add a new field to a note type, optionally at a 0-based index (default: "
     "appended at the end). "
+    + FIELD_NAME_RULES_DOC
+    + " Returns the stored field_name and fields list. "
     + SCHEMA_SENTENCE
     + " "
     + FULL_SYNC_FLAG_DOC
