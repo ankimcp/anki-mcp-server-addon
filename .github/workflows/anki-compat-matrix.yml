@@ -26,6 +26,10 @@
 # not pinning typing_extensions, there is no faithful install to test. Those
 # bundles ship typing_extensions 4.16.0, which is not affected by this bug.
 #
+# Each matrix entry also runs the media URL download unit tests in that Anki's
+# environment, so they exercise its own anki.httpclient and pinned
+# requests/urllib3 rather than the latest ones unit-tests.yml installs.
+#
 # Separate from anki-compat.yml because that canary tests the LATEST aqt on
 # several OSes and files issues; this tests FIXED old Anki versions on Linux
 # only (the failure is pure Python) and is cheap enough to gate PRs. The
@@ -154,3 +158,42 @@ jobs:
         # vendored package needing a newer typing_extensions fails here with
         # the full traceback.
         run: python tests/smoke/import_smoke.py --preload-aqt "$PWD/addon"
+
+      # The media URL download unit tests, on THIS Anki's own HTTP stack: the
+      # real anki.httpclient.HttpClient with the requests/urllib3 versions
+      # anki-release pins (unit-tests.yml only ever sees the latest ones).
+      # pytest is installed under a constraints file of everything already
+      # installed, so pip can add packages but never move one of Anki's pins;
+      # the check below fails the job if anything moved anyway.
+      - name: Install the unit-test runner without touching Anki's pins
+        run: |
+          python -m pip list --format=freeze > "$RUNNER_TEMP/anki-pins.txt"
+          python -m pip install -c "$RUNNER_TEMP/anki-pins.txt" "pytest>=9.0.0" "pytest-asyncio>=1.0.0"
+          python -m pip list --format=freeze > "$RUNNER_TEMP/after-pytest.txt"
+          python - "$RUNNER_TEMP/anki-pins.txt" "$RUNNER_TEMP/after-pytest.txt" <<'EOF'
+          import sys
+          def pins(path):
+              return dict(l.strip().split("==", 1) for l in open(path) if "==" in l)
+          before, after = pins(sys.argv[1]), pins(sys.argv[2])
+          moved = {name: (v, after.get(name)) for name, v in before.items() if after.get(name) != v}
+          if moved:
+              sys.exit(f"Installing pytest changed Anki's pinned packages: {moved}")
+          EOF
+          python -c "import importlib.metadata as m; [print(f'{d}: {m.version(d)}') for d in ('anki', 'requests', 'urllib3', 'idna', 'certifi', 'pytest', 'pytest-asyncio')]"
+          python -c "from anki.httpclient import HttpClient; print('HttpClient:', HttpClient.__module__)"
+
+      # The tests import the add-on from the checkout, which has no vendor/
+      # until a build; take it from the artifact this job already tests.
+      # ANKIMCP_TEST_ANKI_HTTPCLIENT=1 makes tests/unit/conftest.py import
+      # anki.httpclient before the vendor path (as inside Anki) and makes the
+      # tests use the real HttpClient, failing rather than falling back to
+      # their requests-based stand-in if it cannot be imported.
+      - name: Media download unit tests on this Anki's HTTP stack
+        env:
+          ANKIMCP_TEST_ANKI_HTTPCLIENT: "1"
+        run: |
+          python -c "import zipfile; z = zipfile.ZipFile('artifact/anki_mcp_server.ankiaddon'); z.extractall('anki_mcp_server', [n for n in z.namelist() if n.startswith('vendor/')])"
+          python -m pytest -v -rs \
+            tests/unit/test_media_download.py \
+            tests/unit/test_store_media_file_prefetch.py \
+            tests/unit/test_tool_prefetch.py

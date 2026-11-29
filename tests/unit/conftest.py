@@ -11,10 +11,24 @@ into ``sys.modules`` before the package ``__init__`` triggers Anki-specific code
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
 from unittest.mock import MagicMock
+
+# ---------------------------------------------------------------------------
+# 0. Anki's own HTTP stack, when a CI job asks for it
+#
+# The Anki version matrix (anki-compat-matrix.yml) runs the media download
+# tests with ANKIMCP_TEST_ANKI_HTTPCLIENT=1 inside a real anki-release install.
+# Import anki.httpclient (and with it Anki's requests/urllib3/idna/certifi)
+# BEFORE the vendor path goes in, as Anki has by the time add-ons load, so the
+# vendored idna/certifi do not shadow Anki's. A failed import fails the run;
+# tests/unit/media_servers.py then uses the real HttpClient, never the stand-in.
+# ---------------------------------------------------------------------------
+if os.environ.get("ANKIMCP_TEST_ANKI_HTTPCLIENT") == "1":
+    import anki.httpclient  # noqa: F401
 
 
 class _StubModule(types.ModuleType):

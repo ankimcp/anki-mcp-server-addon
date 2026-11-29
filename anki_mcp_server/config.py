@@ -94,6 +94,18 @@ class Config:
     # Example: ["192.168.1.50", "my-nas.local"]
     media_allowed_hosts: List[str] = field(default_factory=list)
 
+    # Largest file a URL import may download, in megabytes (1 MB = 1,048,576
+    # bytes). Larger responses are refused (by Content-Length up front, or as
+    # soon as the body passes the limit).
+    media_max_download_mb: float = 50
+
+    # Total time a URL import may take, in seconds, covering DNS checks,
+    # redirects and the whole body -- not just one socket read. Keep it well
+    # below 25: over the tunnel a tool call that takes longer than the
+    # tunnel's 25 s response timeout is reported to the client as failed,
+    # although the file may still be stored.
+    media_download_timeout_seconds: float = 20
+
     # General
 
     # Show the "AnkiMCP Server Settings..." item in Anki's Tools menu. Set false

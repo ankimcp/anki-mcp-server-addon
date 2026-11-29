@@ -15,9 +15,11 @@ Error Handling Strategy:
     background thread where FastMCP catches them and sets isError=True.
 """
 
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 from functools import wraps
 import logging
+
+from .queue_bridge import BridgeError
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,19 @@ class HandlerError(Exception):
 # then re-raised on the background thread where FastMCP will catch it and set
 # isError=True in the MCP protocol response.
 # ------------------------------------------------------------------------------
+def _format_handler_error(e: HandlerError) -> Exception:
+    """Log a HandlerError and build the plain Exception the AI client sees."""
+    logger.warning("Handler error: %s (hint: %s, code: %s)", e.message, e.hint, e.code)
+    msg = e.message
+    if e.code:
+        msg = f"[{e.code}] {msg}"
+    if e.hint:
+        msg += f" (hint: {e.hint})"
+    if e.data:
+        msg += f" (context: {e.data})"
+    return Exception(msg)
+
+
 def _error_handler(func: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a handler to catch exceptions and format error messages.
 
@@ -94,21 +109,38 @@ def _error_handler(func: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return func(*args, **kwargs)
         except HandlerError as e:
-            # Log for debugging
-            logger.warning("Handler error: %s (hint: %s, code: %s)", e.message, e.hint, e.code)
-            # Format message with code, hint and context for AI client
-            msg = e.message
-            if e.code:
-                msg = f"[{e.code}] {msg}"
-            if e.hint:
-                msg += f" (hint: {e.hint})"
-            if e.data:
-                msg += f" (context: {e.data})"
-            raise Exception(msg)
+            raise _format_handler_error(e)
         except Exception as e:
             # Log full traceback for debugging
             logger.exception("Unexpected handler error: %s", e)
             raise  # Re-raise as-is, request_processor will catch it
+
+    return wrapper
+
+
+def _async_error_handler(
+    func: Callable[..., Awaitable[Any]],
+) -> Callable[..., Awaitable[Any]]:
+    """Async counterpart of ``_error_handler`` for steps that run on the
+    asyncio side (``@Tool(prefetch=...)``).
+
+    A HandlerError becomes the same plain Exception ``_error_handler`` builds,
+    so FastMCP reports it exactly like an error from a main-thread handler. A
+    ``BridgeError`` from a main-thread hop made inside the step already carries
+    the formatted text (and was logged on the main thread), so it passes
+    through untouched.
+    """
+    @wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await func(*args, **kwargs)
+        except HandlerError as e:
+            raise _format_handler_error(e)
+        except BridgeError:
+            raise
+        except Exception as e:
+            logger.exception("Unexpected handler error: %s", e)
+            raise
 
     return wrapper
 

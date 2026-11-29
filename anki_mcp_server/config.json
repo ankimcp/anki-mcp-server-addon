@@ -18,6 +18,8 @@
   "media_import_dir": "",
   "media_allowed_types": [],
   "media_allowed_hosts": [],
+  "media_max_download_mb": 50,
+  "media_download_timeout_seconds": 20,
   "show_settings_menu_item": true,
   "show_toolbar_indicator": true,
   "show_sync_tooltip": true,

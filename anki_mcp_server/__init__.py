@@ -279,6 +279,7 @@ from .config import Config, ConfigManager
 from .connection_manager import ConnectionManager
 from .diagnostics_section import DiagnosticsSection
 from .http_auth import validate_http_api_key
+from .media_download import validate_media_download_limits
 from .tool_decorator import (
     validate_disabled_tools,
     validate_enabled_destructive_tools,
@@ -341,6 +342,7 @@ def _on_profile_opened() -> None:
     )
     warnings.extend(validate_http_allowlist(config))
     warnings.extend(validate_http_api_key(config))
+    warnings.extend(validate_media_download_limits(config))
     tunnel_config_warnings = [
         *validate_tunnel_server_url(config),
         *validate_tunnel_proxy(config),

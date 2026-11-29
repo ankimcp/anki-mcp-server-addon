@@ -223,6 +223,8 @@ Edit via Anki's *Tools → Add-ons → AnkiMCP Server → Config*:
   "media_import_dir": "",
   "media_allowed_types": [],
   "media_allowed_hosts": [],
+  "media_max_download_mb": 50,
+  "media_download_timeout_seconds": 20,
   "show_settings_menu_item": true,
   "show_toolbar_indicator": true,
   "show_sync_tooltip": true,
@@ -487,7 +489,8 @@ The `cors_expose_headers` setting controls which response headers browsers can r
 The `store_media_file` tool validates all inputs to prevent path traversal and SSRF attacks:
 
 - **File paths** are restricted to media files only (images, audio, video) via MIME type checking
-- **URLs** must use `http://` or `https://` and cannot target private/internal networks
+- **URLs** must use `http://` or `https://` and cannot target private/internal networks — redirect targets are checked the same way before they are followed
+- **URL downloads** run in the background (Anki stays responsive) with a size limit and a total time limit
 - **Filenames** are sanitized to remove path traversal sequences
 
 Optional hardening via config:
@@ -496,13 +499,19 @@ Optional hardening via config:
 {
   "media_import_dir": "/Users/me/anki-media",
   "media_allowed_types": ["application/pdf"],
-  "media_allowed_hosts": ["192.168.1.50", "my-nas.local"]
+  "media_allowed_hosts": ["192.168.1.50", "my-nas.local"],
+  "media_max_download_mb": 50,
+  "media_download_timeout_seconds": 20
 }
 ```
 
 - `media_import_dir` — restrict file path imports to this directory tree (empty = no restriction)
 - `media_allowed_types` — allow additional MIME types beyond image/audio/video
 - `media_allowed_hosts` — allow specific hosts to bypass private network blocking
+- `media_max_download_mb` — largest file a URL import may download, in MB (default 50)
+- `media_download_timeout_seconds` — total time a URL import may take, including redirects (default 20). Values near or above 25 can outlast the tunnel's 25-second response timeout: the remote client then sees the call fail although the file may still be stored.
+
+Only uncompressed downloads are accepted, and at most 4 URL downloads run at once. URLs that different parsers could read differently (spaces or control characters, a backslash or percent-encoding in the host, an IPv6 zone id, a host name that is not valid IDNA) are refused as "Malformed or ambiguous URL"; pass a plain `http(s)://` URL. An internationalized host name in `media_allowed_hosts` works in either spelling (`nas-büro.local` or `xn--nas-bro-r2a.local`): entries are matched against the name the add-on connects to, however the URL spells it.
 
 ## Available Tools
 
