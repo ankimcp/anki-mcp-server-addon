@@ -14,14 +14,14 @@ class TestToolDiscovery:
         assert len(tools) > 0
 
     def test_tool_count_on_default_server(self):
-        """66 tools are registered. The default server (.docker/config.json)
+        """67 tools are registered. The default server (.docker/config.json)
         opts in change_note_type, so the three gated tools it leaves hidden
         are model_field_remove (destructive) and gui_deck_review /
-        gui_answer_card (opt-in): 66 - 3 = 63.
+        gui_answer_card (opt-in): 67 - 3 = 64.
         """
         names = [t["name"] for t in list_tools()]
         assert len(names) == len(set(names))
-        assert len(names) == 63, sorted(names)
+        assert len(names) == 64, sorted(names)
 
     def test_list_decks_tool_exists(self):
         """list_decks tool should be registered."""

@@ -271,6 +271,7 @@ def test_real_tool_spot_checks(tools_list, name, read_only, destructive, open_wo
 
 _IDEMPOTENT_TOOLS_DESTRUCTIVE_HINT = {
     "create_deck": False,
+    "delete_deck": True,
     "update_deck_description": True,
     "delete_notes": True,
     "delete_media_file": True,
