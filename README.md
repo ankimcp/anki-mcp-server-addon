@@ -528,7 +528,7 @@ Every tool also carries MCP annotations (since 0.31.0): a human-readable `title`
 | `sync` | Synchronize collection with AnkiWeb (asynchronous job: `sync()` starts a sync, `sync(job_id)` polls its status, `sync(job_id, resolve=...)` resolves a full-sync conflict) |
 | `list_decks` | List all decks in the collection |
 | `create_deck` | Create a new deck |
-| `delete_deck` | Delete a normal deck and its subdecks, by name or ID. Refuses a deck tree that holds cards unless `delete_cards=true`; never deletes parent decks, the default deck or filtered decks (use `filtered_deck_delete`). Returns `deleted_decks` and `cards_deleted` |
+| `delete_deck` | Delete an empty normal deck and its subdecks, by name or ID. Refuses a deck tree that holds any card, counting cards whose home deck is in the tree while they sit in a filtered deck elsewhere (move them with `card_change_deck` or delete them with `delete_notes` first) and never deletes a card or note; never deletes parent decks, the default deck or filtered decks (use `filtered_deck_delete`). Returns `deleted_decks` and `message` |
 | `get_deck_description` | Read a deck's stored description and Markdown setting; returns `deck_id`, `name`, `description` and `is_markdown` |
 | `update_deck_description` | Replace a deck's description and optionally change `is_markdown`; an empty string clears the description, and an omitted or null Markdown setting preserves its current value |
 | `find_notes` | Search for notes using Anki's search syntax. `include_first_field=true` adds a `noteLabels` array (`{noteId, firstField, truncated, fullLength}`) so you can search and label notes in one call |

@@ -69,8 +69,8 @@ def _check_deletable(deck: dict[str, Any], tree: list[dict[str, Any]]) -> None:
         )
 
 
-def _cards_to_delete(col: Any, tree: list[dict[str, Any]]) -> int:
-    """Count the cards Anki deletes with these decks.
+def _cards_in_tree(col: Any, tree: list[dict[str, Any]]) -> int:
+    """Count the cards Anki would delete with these decks.
 
     Anki deletes every card whose deck (``did``) or home deck (``odid``) is
     one of the normal decks; a filtered subdeck's other cards go back to
@@ -87,14 +87,18 @@ def _cards_to_delete(col: Any, tree: list[dict[str, Any]]) -> int:
 
 @Tool(
     "delete_deck",
-    "Delete a normal deck together with all of its subdecks, by name or ID. "
-    "Parent decks are never deleted. A deck tree that holds cards (in the deck "
-    "or any subdeck) is refused unless delete_cards is true, in which case "
-    "those cards and any notes left without cards are deleted too. Cards in a "
-    "filtered subdeck that belong to a deck outside the tree return to their "
-    "home deck. The default deck (ID 1) and filtered decks cannot be deleted; "
-    "filtered_deck_delete deletes a filtered deck. Returns deleted_decks (full "
-    "names, the deck first, then its subdecks), cards_deleted and message.",
+    "Delete an empty normal deck together with all of its subdecks, by name "
+    "or ID. Only a deck tree with no cards (in the deck or any subdeck) is "
+    "deleted; a tree holding any card is refused and nothing is deleted (a "
+    "card whose home deck is in the tree counts even while it sits in a "
+    "filtered deck elsewhere). This "
+    "tool never deletes a card or note: move the cards out with "
+    "card_change_deck or delete them with delete_notes first. Parent decks "
+    "are never deleted. Cards in a filtered subdeck that belong to a deck "
+    "outside the tree return to their home deck. The default deck (ID 1) and "
+    "filtered decks cannot be deleted; filtered_deck_delete deletes a "
+    "filtered deck. Returns deleted_decks (full names, the deck first, then "
+    "its subdecks) and message.",
     title="Delete Deck",
     write=True,
     idempotent_hint=True,
@@ -108,10 +112,6 @@ def delete_deck(
         Optional[int],
         Field(description="Deck ID; omit when deck_name is given"),
     ] = None,
-    delete_cards: Annotated[
-        bool,
-        Field(description="Also delete the cards in the deck and its subdecks; without it a deck tree holding cards is refused"),
-    ] = False,
 ) -> dict[str, Any]:
     col = get_col()
     deck = _find_deck(col, deck_name, deck_id)
@@ -120,14 +120,17 @@ def delete_deck(
     tree = [deck] + [child for child in children if child is not None]
     _check_deletable(deck, tree)
 
-    card_count = _cards_to_delete(col, tree)
-    if card_count and not delete_cards:
+    card_count = _cards_in_tree(col, tree)
+    if card_count:
         raise HandlerError(
             f'Deck "{deck["name"]}" and its subdecks hold {card_count} '
-            f"card{_plural(card_count)}",
+            f"card{_plural(card_count)}, so it was not deleted",
             hint=(
-                "Move the cards with card_change_deck first, or pass "
-                "delete_cards=true to delete them with the deck"
+                "delete_deck only deletes empty decks: move the cards to another "
+                "deck with card_change_deck, or delete them with delete_notes, "
+                "then try again. A card that sits in a filtered deck still counts "
+                "for its home deck; card_change_deck moves it out of the "
+                "filtered deck too"
             ),
             code="validation_error",
             deck_id=deck["id"],
@@ -135,16 +138,12 @@ def delete_deck(
             card_count=card_count,
         )
 
-    result = col.decks.remove([deck["id"]])
+    col.decks.remove([deck["id"]])
     subdeck_count = len(tree) - 1
     subdecks = (
         f" and {subdeck_count} subdeck{_plural(subdeck_count)}" if subdeck_count else ""
     )
     return {
         "deleted_decks": [d["name"] for d in tree],
-        "cards_deleted": result.count,
-        "message": (
-            f'Deleted deck "{deck["name"]}"{subdecks}; '
-            f"{result.count} card{_plural(result.count)} deleted"
-        ),
+        "message": f'Deleted deck "{deck["name"]}"{subdecks}',
     }

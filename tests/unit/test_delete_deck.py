@@ -1,15 +1,21 @@
 """Guard delete_deck's refusals and card accounting without a running Anki.
 
+The fake database runs the tool's real SQL (with its real positional arguments)
+against an in-memory sqlite ``cards`` table built from the fake cards, so a
+change to the emptiness query is caught here.
+
 The fake collection models the parts of Anki that delete_deck relies on:
 case-insensitive name lookup, ``children()`` (every descendant, by name
 prefix), and ``remove()``, which follows rslib ``remove_decks_and_child_decks``:
 it removes the deck and every descendant (never a parent), deletes cards whose
 deck or home deck is a removed normal deck, and returns a filtered deck's other
-cards to their home decks. Real-Anki behaviour is covered by
+cards to their home decks. delete_deck must never reach that card deletion: it
+only removes decks that hold no cards. Real-Anki behaviour is covered by
 tests/e2e/test_delete_deck.py.
 """
 from __future__ import annotations
 
+import sqlite3
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -62,10 +68,19 @@ class FakeDb:
     def __init__(self, decks: FakeDecks) -> None:
         self._decks = decks
 
-    def scalar(self, sql: str, *args: int) -> int:
-        assert sql.startswith("select count() from cards where did in (")
-        ids = set(args[: len(args) // 2])
-        return sum(1 for c in self._decks.cards if c.did in ids or c.odid in ids)
+    def scalar(self, sql: str, *args: Any) -> Any:
+        """Run the tool's real SQL on a sqlite copy of the cards (positional args, like Anki's)."""
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("create table cards (id integer primary key, did integer, odid integer)")
+            conn.executemany(
+                "insert into cards (id, did, odid) values (?, ?, ?)",
+                [(i, c.did, c.odid) for i, c in enumerate(self._decks.cards, start=1)],
+            )
+            row = conn.execute(sql, args).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
 
 
 def _deck(did: int, name: str, dyn: int = 0) -> dict[str, Any]:
@@ -111,7 +126,7 @@ class TestDeletesEmptyDecks:
         result = delete_deck(deck_name="prep::sd::caching")
 
         assert result["deleted_decks"] == ["Prep::SD::Caching"]
-        assert result["cards_deleted"] == 0
+        assert result["message"] == 'Deleted deck "Prep::SD::Caching"'
         assert col.decks.removed == [[12]]
 
     def test_by_id_deletes_subdecks_and_never_parents(self, delete_deck, make_col):
@@ -119,39 +134,119 @@ class TestDeletesEmptyDecks:
         result = delete_deck(deck_id=11)
 
         assert result["deleted_decks"] == ["Prep::SD", "Prep::SD::Caching"]
-        assert "1 subdeck" in result["message"]
+        assert result["message"] == 'Deleted deck "Prep::SD" and 1 subdeck'
         assert col.decks.removed == [[11]]
         assert {"Prep", "Prep::Behavioral"} <= {d["name"] for d in col.decks.decks.values()}
 
+    def test_empty_tree_with_empty_subdecks_pluralizes_message(self, delete_deck, make_col):
+        col = make_col(TREE)
+        result = delete_deck(deck_name="Prep")
 
-class TestCards:
+        assert result["deleted_decks"] == [
+            "Prep", "Prep::Behavioral", "Prep::SD", "Prep::SD::Caching",
+        ]
+        assert result["message"] == 'Deleted deck "Prep" and 3 subdecks'
+        assert col.decks.removed == [[10]]
+
+    def test_response_has_exactly_deleted_decks_and_message(self, delete_deck, make_col):
+        make_col(TREE)
+        result = delete_deck(deck_name="Prep::SD::Caching")
+
+        assert set(result) == {"deleted_decks", "message"}
+        assert "card" not in result["message"]
+
+
+class TestSchema:
+    def test_delete_cards_is_not_a_parameter(self, tools_list):
+        tool = next(t for t in tools_list if t.name == "delete_deck")
+        assert set(tool.inputSchema["properties"]) == {"deck_name", "deck_id"}
+
+    def test_delete_cards_is_not_accepted_by_the_handler(self, delete_deck, make_col):
+        make_col(TREE)
+        with pytest.raises(TypeError):
+            delete_deck(deck_name="Prep::SD::Caching", delete_cards=True)
+
+    def test_description_mentions_neither_delete_cards_nor_cards_deleted(self, tools_list):
+        tool = next(t for t in tools_list if t.name == "delete_deck")
+        assert "delete_cards" not in tool.description
+        assert "cards_deleted" not in tool.description
+
+
+class TestCardsAreNeverDeleted:
+    @staticmethod
+    def _snapshot(col):
+        return (
+            {did: dict(d) for did, d in col.decks.decks.items()},
+            list(col.decks.cards),
+            list(col.decks.removed),
+        )
+
     def test_refuses_deck_whose_subdeck_holds_cards(self, delete_deck, make_col, handler_error):
         col = make_col(TREE, [Card(12), Card(12)])
+        before = self._snapshot(col)
         with pytest.raises(handler_error) as exc:
             delete_deck(deck_name="Prep")
 
         assert exc.value.code == "validation_error"
-        assert "2 cards" in exc.value.message
-        assert "delete_cards" in exc.value.hint
-        assert col.decks.removed == []
+        assert exc.value.message == (
+            'Deck "Prep" and its subdecks hold 2 cards, so it was not deleted'
+        )
+        assert self._snapshot(col) == before
+        assert exc.value.data == {"deck_id": 10, "deck_name": "Prep", "card_count": 2}
+
+    def test_refusal_hint_points_to_alternatives_not_delete_cards(
+        self, delete_deck, make_col, handler_error
+    ):
+        make_col(TREE, [Card(12)])
+        with pytest.raises(handler_error) as exc:
+            delete_deck(deck_name="Prep")
+
+        assert "card_change_deck" in exc.value.hint
+        assert "delete_notes" in exc.value.hint
+        assert "delete_cards" not in exc.value.hint
+        assert "filtered_deck_empty" not in exc.value.hint
+        assert "filtered_deck_delete" not in exc.value.hint
+
+    def test_refuses_filtered_subdeck_holding_card_whose_home_is_in_the_tree(
+        self, delete_deck, make_col, handler_error
+    ):
+        decks = TREE + [_deck(14, "Prep::Cram", dyn=1)]
+        col = make_col(decks, [Card(14, odid=12)])
+        before = self._snapshot(col)
+        with pytest.raises(handler_error) as exc:
+            delete_deck(deck_name="Prep")
+
+        assert exc.value.data["card_count"] == 1
+        assert self._snapshot(col) == before
+
+    def test_refusal_message_singular_for_one_card(self, delete_deck, make_col, handler_error):
+        make_col(TREE, [Card(10)])
+        with pytest.raises(handler_error) as exc:
+            delete_deck(deck_name="Prep")
+
+        assert exc.value.message == (
+            'Deck "Prep" and its subdecks hold 1 card, so it was not deleted'
+        )
+
+    def test_refuses_card_in_the_deck_itself(self, delete_deck, make_col, handler_error):
+        col = make_col(TREE, [Card(12)])
+        before = self._snapshot(col)
+        with pytest.raises(handler_error) as exc:
+            delete_deck(deck_id=12)
+
+        assert exc.value.data["card_count"] == 1
+        assert self._snapshot(col) == before
 
     def test_counts_cards_whose_home_deck_is_in_the_tree(self, delete_deck, make_col, handler_error):
-        # A card from Prep::SD sitting in a filtered deck elsewhere is deleted with Prep::SD.
+        # A card from Prep::SD sitting in a filtered deck elsewhere is still Prep::SD's.
         decks = TREE + [_deck(30, "Cram", dyn=1)]
         col = make_col(decks, [Card(30, odid=11)])
-        with pytest.raises(handler_error):
+        before = self._snapshot(col)
+        with pytest.raises(handler_error) as exc:
             delete_deck(deck_name="Prep::SD")
-        assert col.decks.removed == []
 
-    def test_delete_cards_reports_anki_count(self, delete_deck, make_col):
-        col = make_col(TREE, [Card(10), Card(12), Card(13), Card(20)])
-        result = delete_deck(deck_name="Prep", delete_cards=True)
-
-        assert result["cards_deleted"] == 3
-        assert result["deleted_decks"] == [
-            "Prep", "Prep::Behavioral", "Prep::SD", "Prep::SD::Caching",
-        ]
-        assert col.decks.cards == [Card(20)]
+        assert exc.value.data["card_count"] == 1
+        assert self._snapshot(col) == before
 
     def test_filtered_subdeck_holding_outside_cards_is_not_a_card_loss(self, delete_deck, make_col):
         # Cards in a filtered subdeck whose home is outside the tree go home.
@@ -159,8 +254,8 @@ class TestCards:
         col = make_col(decks, [Card(14, odid=20)])
         result = delete_deck(deck_name="Prep")
 
-        assert result["cards_deleted"] == 0
         assert "Prep::Cram" in result["deleted_decks"]
+        assert set(result) == {"deleted_decks", "message"}
         assert col.decks.cards == [Card(20)]
 
 
@@ -180,7 +275,7 @@ class TestRefusals:
     def test_filtered_deck_points_to_filtered_deck_delete(self, delete_deck, make_col, handler_error):
         col = make_col(TREE + [_deck(30, "Cram", dyn=1)])
         with pytest.raises(handler_error) as exc:
-            delete_deck(deck_name="Cram", delete_cards=True)
+            delete_deck(deck_name="Cram")
 
         assert "filtered_deck_delete" in exc.value.hint
         assert col.decks.removed == []
