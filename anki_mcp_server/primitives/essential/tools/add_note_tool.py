@@ -13,7 +13,9 @@ logger = logging.getLogger(__name__)
 @Tool(
     "add_note",
     "Add a new note to Anki. Use model_names to see available note types and "
-    "model_field_names to see required fields. Returns the note ID on success. "
+    "model_field_names to see its fields. fields must include every field of the "
+    'note type: use "" for a field with no content; the first field must not be '
+    "empty. Returns the note ID on success. "
     "Intended for notes the user has asked to create.",
     title="Add Note",
     write=True,
@@ -64,7 +66,8 @@ def add_note(
     if not sort_field_value or not sort_field_value.strip():
         raise HandlerError(
             f"Sort field '{sort_field}' cannot be empty",
-            hint="The first field (sort field) must have content. Other fields can be empty.",
+            hint='The first field (sort field) must have content. Every other field must '
+                 'still be present in fields, but may be "".',
             deck_name=deck_name,
             model_name=model_name,
             sort_field=sort_field,
@@ -76,7 +79,9 @@ def add_note(
     if missing_fields:
         raise HandlerError(
             f"Missing required fields: {', '.join(missing_fields)}",
-            hint="Use model_field_names tool to see required fields for this model.",
+            hint='Every field of the note type must be present in fields; use "" for a '
+                 "field with no content. Use model_field_names tool to see all fields "
+                 "for this model.",
             deck_name=deck_name,
             model_name=model_name,
             provided_fields=provided_fields,

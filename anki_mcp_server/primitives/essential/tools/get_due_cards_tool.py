@@ -5,6 +5,7 @@ from pydantic import Field
 
 from ....tool_decorator import Tool
 from ....handler_wrappers import HandlerError, get_col
+from .._home_schedule import home_queue_and_due
 from ._render_helpers import render_question, render_answer
 
 logger = logging.getLogger(__name__)
@@ -146,6 +147,8 @@ def get_due_cards(
         has_images = _has_images(fields)
         has_audio = _has_audio(fields)
 
+        _, due = home_queue_and_due(card.type, card.queue, card.due, card.odid, card.odue)
+
         found_card = {
             "cardId": card.id,
             "front": front,
@@ -153,7 +156,7 @@ def get_due_cards(
             "filteredDeckName": filtered_deck_name,
             "modelName": model_name,
             "queueType": queue_type,
-            "due": card.due,
+            "due": due,
             "interval": card.ivl,
             "factor": card.factor,
             "has_images": has_images,

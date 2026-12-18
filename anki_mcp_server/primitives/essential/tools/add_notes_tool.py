@@ -16,7 +16,8 @@ class NoteEntry(BaseModel):
     """A single note to add in a batch."""
 
     fields: dict[str, str] = Field(
-        description="Field values as key-value pairs "
+        description="Values for every field of the note type, by name; "
+        'use "" for a field with no content '
         '(e.g., {"Front": "question", "Back": "answer"})'
     )
     tags: list[str] | None = Field(
@@ -32,7 +33,9 @@ class NoteEntry(BaseModel):
     "individual failures don't affect others. "
     "Intended for notes the user has asked to create. "
     "Returns summary counts (created, skipped, failed) and a per-note results array with status and note_id. "
-    'Each note is {"fields": {...}, "tags": [...]}; tags is a JSON array.',
+    'Each note is {"fields": {...}, "tags": [...]}; tags is a JSON array. '
+    "Each note's fields must include every field of the note type: "
+    'use "" for a field with no content; the first field must not be empty.',
     title="Add Notes",
     write=True,
     destructive_hint=False,
@@ -225,7 +228,11 @@ def _validate_note_entry(
     # Check for missing fields
     missing = model_fields_set - provided
     if missing:
-        return f"Missing required fields: {', '.join(sorted(missing))}"
+        return (
+            f"Missing required fields: {', '.join(sorted(missing))}. "
+            'Every field of the note type must be present; use "" for a field '
+            "with no content."
+        )
 
     # Check for extra fields
     extra = provided - model_fields_set
@@ -235,6 +242,9 @@ def _validate_note_entry(
     # Check sort field is non-empty
     sort_value = entry.fields.get(sort_field, "")
     if not sort_value or not sort_value.strip():
-        return f"Sort field '{sort_field}' cannot be empty"
+        return (
+            f"Sort field '{sort_field}' cannot be empty. The first field must have "
+            'content; every other field must still be present, but may be "".'
+        )
 
     return None

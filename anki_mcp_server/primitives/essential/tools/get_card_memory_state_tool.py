@@ -6,6 +6,7 @@ from pydantic import Field
 
 from ....tool_decorator import Tool
 from ....handler_wrappers import HandlerError, get_col
+from .._home_schedule import home_queue_and_due
 
 logger = logging.getLogger(__name__)
 
@@ -80,12 +81,13 @@ def get_card_memory_state(
 
 def _extract_card_state(col: Any, card: Any, recompute: bool) -> dict[str, Any]:
     cid = card.id
+    queue, due = home_queue_and_due(card.type, card.queue, card.due, card.odid, card.odue)
 
     info = {
         "card_id": cid,
         "interval": card.ivl,
-        "due": card.due,
-        "queue": _QUEUE_NAMES.get(card.queue, f"unknown({card.queue})"),
+        "due": due,
+        "queue": _QUEUE_NAMES.get(queue, f"unknown({queue})"),
         "type": _TYPE_NAMES.get(card.type, f"unknown({card.type})"),
         "reps": card.reps,
         "lapses": card.lapses,
@@ -111,7 +113,7 @@ def _extract_card_state(col: Any, card: Any, recompute: bool) -> dict[str, Any]:
         stability = info.get("stability")
         if stability and stability > 0 and card.ivl > 0 and card.type == 2:
             today = col.sched.today
-            elapsed_days = today - (card.due - card.ivl)
+            elapsed_days = today - (due - card.ivl)
             info["elapsed_days"] = elapsed_days
             if elapsed_days >= 0:
                 # FSRS-5+ power-forgetting curve: R = (1 + elapsed/9S)^-1

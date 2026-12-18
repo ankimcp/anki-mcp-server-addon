@@ -4,6 +4,7 @@ from pydantic import Field
 
 from ....tool_decorator import Tool
 from ....handler_wrappers import HandlerError, get_col
+from .._home_schedule import home_queue_and_due
 from ._render_helpers import render_question_with_style, render_answer
 
 
@@ -41,13 +42,15 @@ def present_card(
     model = note.note_type()
     note_type = model["name"] if model else "Unknown"
 
+    _, due = home_queue_and_due(card.type, card.queue, card.due, card.odid, card.odue)
+
     card_info = {
         "card_id": card.id,
         "deck_name": deck_name,
         "filtered_deck_name": filtered_deck_name,
         "question": render_question_with_style(card),
         "note_type": note_type,
-        "due": card.due,
+        "due": due,
         "interval": card.ivl,
         "ease_factor": card.factor,
         "reviews": card.reps,

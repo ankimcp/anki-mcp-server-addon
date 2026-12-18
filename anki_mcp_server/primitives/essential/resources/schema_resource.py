@@ -116,7 +116,7 @@ def _get_entities() -> dict[str, Any]:
                     "type": "int",
                     "description": (
                         "Queue status: 0=new, 1=learning, 2=review, 3=day-learn, "
-                        "-1=suspended, -2=user-buried, -3=scheduler-buried"
+                        "-1=suspended, -2=scheduler-buried, -3=user-buried"
                     ),
                 },
                 "due": {
@@ -397,8 +397,8 @@ def _get_concepts() -> dict[str, Any]:
                 "2=review (due for review on specific day), "
                 "3=day-learning (learning step spanning days), "
                 "-1=suspended (manually excluded from study), "
-                "-2=user-buried (hidden until tomorrow by user), "
-                "-3=scheduler-buried (auto-buried, e.g., sibling card seen today)."
+                "-2=scheduler-buried (auto-buried, e.g., sibling card seen today), "
+                "-3=user-buried (hidden until tomorrow by user)."
             ),
         },
         "ids_and_timestamps": {

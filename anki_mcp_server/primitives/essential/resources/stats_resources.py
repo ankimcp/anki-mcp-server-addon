@@ -1,9 +1,11 @@
 # primitives/essential/resources/stats_resources.py
 """Stats resources - today's stats, forecast, and collection statistics."""
 
+from collections import Counter
 from typing import Any
 
 from ....resource_decorator import Resource
+from .._home_schedule import home_queue_and_due
 
 
 # ============================================================================
@@ -164,7 +166,7 @@ def stats_forecast() -> dict[str, Any]:
     due_by_day = col.db.all(
         """
         SELECT due - ?, count() FROM cards
-        WHERE queue = 2 AND due > ? AND due <= ?
+        WHERE odid = 0 AND queue = 2 AND due > ? AND due <= ?
         GROUP BY due
         """,
         today, today, today + 30,
@@ -172,6 +174,12 @@ def stats_forecast() -> dict[str, Any]:
 
     # Convert to dict for easy lookup
     due_map = {day_offset: count for day_offset, count in due_by_day}
+
+    # A card in a filtered deck counts on the day it is due in its home deck
+    for row in col.db.all("SELECT type, queue, due, odid, odue FROM cards WHERE odid != 0"):
+        queue, due = home_queue_and_due(*row)
+        if queue == 2 and today < due <= today + 30:
+            due_map[due - today] = due_map.get(due - today, 0) + 1
 
     # Build forecast with 0 for days with no due cards
     for day_offset in range(1, 31):
@@ -248,11 +256,14 @@ def stats_collection() -> dict[str, Any]:
 
     # Cards by queue state
     # queue: 0=new, 1=learning, 2=review, 3=day-learn, -1=suspended, -2/-3=buried
-    queue_counts = col.db.all(
+    queue_counts = Counter(dict(col.db.all(
         """
-        SELECT queue, count() FROM cards GROUP BY queue
+        SELECT queue, count() FROM cards WHERE odid = 0 GROUP BY queue
         """
-    )
+    )))
+    # A card in a filtered deck is counted by its home-deck queue
+    for row in col.db.all("SELECT type, queue, due, odid, odue FROM cards WHERE odid != 0"):
+        queue_counts[home_queue_and_due(*row)[0]] += 1
 
     cards_by_state = {
         "new": 0,
@@ -262,7 +273,7 @@ def stats_collection() -> dict[str, Any]:
         "buried": 0,
     }
 
-    for queue, count in queue_counts:
+    for queue, count in queue_counts.items():
         if queue == 0:
             cards_by_state["new"] = count
         elif queue in (1, 3):  # learning and day-learning
@@ -271,7 +282,7 @@ def stats_collection() -> dict[str, Any]:
             cards_by_state["review"] = count
         elif queue == -1:
             cards_by_state["suspended"] = count
-        elif queue in (-2, -3):  # user-buried and scheduler-buried
+        elif queue in (-2, -3):  # scheduler-buried and user-buried
             cards_by_state["buried"] += count
 
     # Cards by type

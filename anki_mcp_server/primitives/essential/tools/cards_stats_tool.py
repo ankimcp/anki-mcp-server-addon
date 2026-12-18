@@ -20,6 +20,7 @@ from pydantic import Field
 
 from ....tool_decorator import Tool
 from ....handler_wrappers import HandlerError, get_col
+from .._home_schedule import home_queue_and_due
 
 # Cap the page size at 1000 (see the "Payload-size constraint" note above): each reply
 # is dual-encoded (~2x) under a 1 MiB NATS cap, so each copy must stay < ~512 KiB.
@@ -67,38 +68,6 @@ def _is_due_today(queue: int, due: int, sched_today: int, day_cutoff: int) -> bo
         return due <= day_cutoff
     # New (0), suspended (-1), buried (-2/-3), preview (4): not due today.
     return False
-
-
-def _home_queue_and_due(ctype: int, queue: int, due: int, odue: int) -> tuple[int, int]:
-    """Return the ``(queue, due)`` a filtered card goes back to in its home deck.
-
-    In a filtered deck ``due`` is a position in that deck (starting at -100000), the
-    real due is kept in ``odue``, and a deck that does not reschedule forces the
-    queue to review. This mirrors rslib's ``remove_from_filtered_deck_restoring_queue``:
-    ``odue`` replaces ``due`` when set, a non-negative queue is rebuilt from the card
-    type, and a suspended/buried queue is kept.
-    """
-    from anki.consts import (
-        CARD_TYPE_NEW,
-        CARD_TYPE_REV,
-        QUEUE_TYPE_DAY_LEARN_RELEARN,
-        QUEUE_TYPE_LRN,
-        QUEUE_TYPE_NEW,
-        QUEUE_TYPE_REV,
-    )
-
-    if odue != 0:
-        due = odue
-    if queue >= 0:
-        if ctype == CARD_TYPE_NEW:
-            queue = QUEUE_TYPE_NEW
-        elif ctype == CARD_TYPE_REV:
-            queue = QUEUE_TYPE_REV
-        elif due > 1_000_000_000:
-            queue = QUEUE_TYPE_LRN
-        else:
-            queue = QUEUE_TYPE_DAY_LEARN_RELEARN
-    return queue, due
 
 
 @Tool(
@@ -212,9 +181,7 @@ def cards_stats(
                 # Card vanished between find_cards and the join (rare race); skip it.
                 continue
             _cid, nid, ctype, queue, ivl, due, odid, odue, tags = row
-            due_queue, due_day = (
-                _home_queue_and_due(ctype, queue, due, odue) if odid else (queue, due)
-            )
+            due_queue, due_day = home_queue_and_due(ctype, queue, due, odid, odue)
             cards.append(
                 {
                     "cid": cid,
