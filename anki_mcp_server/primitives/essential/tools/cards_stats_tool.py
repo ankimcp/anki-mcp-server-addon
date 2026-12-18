@@ -69,13 +69,46 @@ def _is_due_today(queue: int, due: int, sched_today: int, day_cutoff: int) -> bo
     return False
 
 
+def _home_queue_and_due(ctype: int, queue: int, due: int, odue: int) -> tuple[int, int]:
+    """Return the ``(queue, due)`` a filtered card goes back to in its home deck.
+
+    In a filtered deck ``due`` is a position in that deck (starting at -100000), the
+    real due is kept in ``odue``, and a deck that does not reschedule forces the
+    queue to review. This mirrors rslib's ``remove_from_filtered_deck_restoring_queue``:
+    ``odue`` replaces ``due`` when set, a non-negative queue is rebuilt from the card
+    type, and a suspended/buried queue is kept.
+    """
+    from anki.consts import (
+        CARD_TYPE_NEW,
+        CARD_TYPE_REV,
+        QUEUE_TYPE_DAY_LEARN_RELEARN,
+        QUEUE_TYPE_LRN,
+        QUEUE_TYPE_NEW,
+        QUEUE_TYPE_REV,
+    )
+
+    if odue != 0:
+        due = odue
+    if queue >= 0:
+        if ctype == CARD_TYPE_NEW:
+            queue = QUEUE_TYPE_NEW
+        elif ctype == CARD_TYPE_REV:
+            queue = QUEUE_TYPE_REV
+        elif due > 1_000_000_000:
+            queue = QUEUE_TYPE_LRN
+        else:
+            queue = QUEUE_TYPE_DAY_LEARN_RELEARN
+    return queue, due
+
+
 @Tool(
     "cards_stats",
     "Bulk per-card scheduling stats for a deck (subdecks included), FSRS-independent. "
     "For every matching card returns a compact record: cid, nid, the note's tags, and "
     "raw Anki ints for type (0 new, 1 learning, 2 review, 3 relearning) and queue "
     "(-3/-2 buried, -1 suspended, 0 new, 1 lrn, 2 rev, 3 day-lrn), plus interval (days) "
-    "and a computed dueToday flag. No note fields, no HTML, no human-readable names -- "
+    "and a computed dueToday flag (for a card in a filtered deck, from its home-deck "
+    "schedule; type/queue stay the raw current values). No note fields, no HTML, no human-readable names -- "
     "just the scheduling metrics, for bulk analytics. Paginated with limit (default "
     "1000, max 1000) and offset; cards are ordered by card id for stable paging. "
     "Prefer this over find_notes + notes_info + get_card_memory_state when you only need "
@@ -165,7 +198,7 @@ def cards_stats(
         placeholders = ",".join("?" for _ in page_cids)
         rows = col.db.all(
             f"""
-            SELECT c.id, c.nid, c.type, c.queue, c.ivl, c.due, n.tags
+            SELECT c.id, c.nid, c.type, c.queue, c.ivl, c.due, c.odid, c.odue, n.tags
             FROM cards c JOIN notes n ON c.nid = n.id
             WHERE c.id IN ({placeholders})
             """,
@@ -178,7 +211,10 @@ def cards_stats(
             if row is None:
                 # Card vanished between find_cards and the join (rare race); skip it.
                 continue
-            _cid, nid, ctype, queue, ivl, due, tags = row
+            _cid, nid, ctype, queue, ivl, due, odid, odue, tags = row
+            due_queue, due_day = (
+                _home_queue_and_due(ctype, queue, due, odue) if odid else (queue, due)
+            )
             cards.append(
                 {
                     "cid": cid,
@@ -187,7 +223,7 @@ def cards_stats(
                     "type": ctype,
                     "queue": queue,
                     "ivl": ivl,
-                    "dueToday": _is_due_today(queue, due, sched_today, day_cutoff),
+                    "dueToday": _is_due_today(due_queue, due_day, sched_today, day_cutoff),
                 }
             )
 

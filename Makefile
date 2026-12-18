@@ -160,7 +160,7 @@ e2e-down:
 
 # Run E2E tests (assumes container is running)
 e2e-test:
-	pytest tests/e2e/ -v --ignore=tests/e2e/test_tool_filtering_e2e.py --ignore=tests/e2e/test_gui_review_session.py
+	pytest tests/e2e/ -v --ignore=tests/e2e/test_tool_filtering_e2e.py --ignore=tests/e2e/test_gui_review_session.py --ignore=tests/e2e/test_gui_select_card_browser_open.py
 
 # Show container logs (follows -- interactive use only, never in CI)
 e2e-logs:
@@ -207,8 +207,12 @@ e2e-filtered-down:
 # gui_deck_review/gui_answer_card, which are opt-in tools absent from the
 # default server's schema -- it needs the filtered container's
 # `enabled_opt_in_tools` config to see them at all.
+# test_gui_select_card_browser_open.py rides along for a different reason: its
+# tests open the Card Browser, which no tool can close again, so it must not
+# share a server with the browser-closed tests in test_gui_review_tools.py. No
+# such test runs in the filtered suite, so the open browser affects nothing here.
 e2e-filtered-test:
-	MCP_SERVER_URL=http://localhost:3142 pytest tests/e2e/test_tool_filtering_e2e.py tests/e2e/test_model_fields_remove.py tests/e2e/test_gui_review_session.py -v
+	MCP_SERVER_URL=http://localhost:3142 pytest tests/e2e/test_tool_filtering_e2e.py tests/e2e/test_model_fields_remove.py tests/e2e/test_gui_review_session.py tests/e2e/test_gui_select_card_browser_open.py -v
 
 # Show filtered container logs (follows -- interactive use only, never in CI)
 e2e-filtered-logs:

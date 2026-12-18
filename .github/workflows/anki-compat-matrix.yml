@@ -28,10 +28,12 @@
 #
 # Each matrix entry also runs the media URL download unit tests in that Anki's
 # environment, so they exercise its own anki.httpclient and pinned
-# requests/urllib3 rather than the latest ones unit-tests.yml installs.
+# requests/urllib3 rather than the latest ones unit-tests.yml installs, and the
+# private Anki API canary (tests/unit/test_private_anki_api.py), which fails
+# when a private Anki API the add-on uses is missing from that Anki.
 #
 # Separate from anki-compat.yml because that canary tests the LATEST aqt on
-# several OSes and files issues; this tests FIXED old Anki versions on Linux
+# Linux and Windows and files issues; this tests FIXED old Anki versions on Linux
 # only (the failure is pure Python) and is cheap enough to gate PRs. The
 # daily schedule matters too: package.sh resolves dependencies fresh on every
 # build, so a new upstream release can break the next release with no commit
@@ -197,3 +199,18 @@ jobs:
             tests/unit/test_media_download.py \
             tests/unit/test_store_media_file_prefetch.py \
             tests/unit/test_tool_prefetch.py
+
+      # Every private Anki API the add-on uses (found in its source, no list)
+      # must exist in THIS Anki, with compatible call signatures; see
+      # tests/unit/test_private_anki_api.py. ANKIMCP_TEST_REQUIRE_ANKI=1 turns
+      # "Anki not installed" into a failure instead of a skip. Runs even when
+      # the media tests failed, so one result never hides the other; the
+      # vendor/ the conftest needs was extracted by the step above.
+      - name: Private Anki API canary on this Anki
+        if: ${{ !cancelled() }}
+        env:
+          ANKIMCP_TEST_REQUIRE_ANKI: "1"
+        run: |
+          python -m pytest -v -rsP \
+            tests/unit/test_private_anki_api.py \
+            tests/unit/test_private_anki_api_checker.py

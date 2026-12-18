@@ -14,11 +14,16 @@ logger = logging.getLogger(__name__)
     "list_decks",
     "List all available Anki decks, optionally with statistics. "
     "Counts reflect the local collection at call time; this call does not sync with AnkiWeb. "
-    "Returns deck objects with deck_id, name, and is_filtered. With include_stats=true, adds per-deck card counts (new, learn, review, total).",
+    "Returns deck objects with deck_id, name, and is_filtered. With include_stats=true, adds per-deck card counts "
+    "and a collection summary. new_count, learn_count and review_count are the cards due today as Anki's deck list "
+    "shows them: subdecks included, after daily limits. total_in_deck counts all cards in the deck itself, excluding "
+    "subdecks; total_including_children counts all cards in the deck and its subdecks, with no limits. The summary's "
+    "new/learning/review figures add up the top-level decks only, so a subdeck's cards are counted once; total_cards "
+    "is every card in the collection.",
     title="List Decks",
 )
 def list_decks(
-    include_stats: Annotated[bool, Field(description="Add per-deck card counts (new, learn, review, total)")] = False,
+    include_stats: Annotated[bool, Field(description="Add per-deck card counts (due today and totals) and a summary")] = False,
 ) -> dict[str, Any]:
     col = get_col()
 
@@ -59,6 +64,11 @@ def list_decks(
         node_map: dict[int, Any] = {}
         for child in deck_tree.children:
             build_node_map(child, node_map)
+            # A node's due counts already include its subdecks, so only
+            # top-level decks are summed.
+            summary["new_cards"] += child.new_count
+            summary["learning_cards"] += child.learn_count
+            summary["review_cards"] += child.review_count
 
         for deck_pair in deck_name_id_pairs:
             deck_name = deck_pair.name
@@ -81,13 +91,11 @@ def list_decks(
                         "learn_count": learn_count,
                         "review_count": review_count,
                         "total_in_deck": total_in_deck,
+                        "total_including_children": tree_node.total_including_children,
                     },
                 }
 
                 summary["total_cards"] += total_in_deck
-                summary["new_cards"] += new_count
-                summary["learning_cards"] += learn_count
-                summary["review_cards"] += review_count
             else:
                 logger.warning(f"Could not find stats for deck {deck_name}")
                 deck_info = {

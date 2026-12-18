@@ -1,5 +1,4 @@
 from typing import Annotated, Any
-import logging
 
 from pydantic import Field
 
@@ -7,13 +6,26 @@ from ....tool_decorator import Tool
 from ....handler_wrappers import HandlerError
 
 
-logger = logging.getLogger(__name__)
+def _find_open_browser() -> Any:
+    """Return the open Card Browser window, or None.
+
+    A closed Browser is hidden and only deferred-deleted, so it can linger as a
+    top-level widget for a while; visibility is what tells an open one apart.
+    """
+    from aqt.browser import Browser
+    from aqt.qt import QApplication
+
+    for widget in QApplication.topLevelWidgets():
+        if isinstance(widget, Browser) and widget.isVisible():
+            return widget
+    return None
 
 
 @Tool(
     "gui_select_card",
     "Select a specific card in an open Card Browser window. "
-    "Returns true if browser is open and card was selected, false if browser is not open. "
+    "Returns true if browser is open and card was selected, false if browser is not open, "
+    "and an error if the card is not in the browser's current results (run gui_browse with a query that includes it). "
     "For when the user asks to select a card in the browser, in note editing/creation "
     "workflows; not part of a review session. "
     "The Card Browser must already be open (gui_browse opens it).",
@@ -23,12 +35,12 @@ logger = logging.getLogger(__name__)
 def gui_select_card(
     card_id: Annotated[int, Field(description="Card to select in the open browser")],
 ) -> dict[str, Any]:
-    from aqt import mw, dialogs
+    from aqt import mw
 
     if mw is None or mw.col is None:
         raise HandlerError("Anki not ready", hint="Open a profile in Anki first")
 
-    browser = dialogs._dialogs.get("Browser", [None, None])[1]
+    browser = _find_open_browser()
 
     if browser is None:
         return {
@@ -59,26 +71,13 @@ def gui_select_card(
             browserOpen=True,
         )
 
-    if hasattr(browser, "table") and hasattr(browser.table, "select_cards"):
-        browser.table.select_cards([card_id])
-        logger.debug(f"Selected card {card_id} using table.select_cards()")
-    elif hasattr(browser, "table") and hasattr(browser.table, "select_rows"):
-        try:
-            browser.table.select_rows([card_id])
-            logger.debug(f"Selected card {card_id} using table.select_rows()")
-        except Exception as e:
-            logger.warning(f"select_rows failed with card ID: {e}, card may not be in current view")
-            raise HandlerError(
-                f"Failed to select card {card_id}",
-                hint="The card may not be visible in the current browser search results.",
-                cardId=card_id,
-                browserOpen=True,
-            )
-    else:
-        logger.warning("Browser doesn't have expected selection methods, card selection may not work")
+    browser.table.select_single_card(card_id)
+    # In notes mode the note's row is selected and every card of it is returned.
+    if card_id not in browser.table.get_selected_card_ids():
         raise HandlerError(
-            "Browser card selection not supported in this Anki version",
-            hint="This Anki version may not support programmatic card selection in the browser.",
+            f"Card {card_id} is not in the current browser results",
+            hint="Run gui_browse with a query that includes the card (e.g. "
+            f'"cid:{card_id}"), then try selecting it again.',
             cardId=card_id,
             browserOpen=True,
         )

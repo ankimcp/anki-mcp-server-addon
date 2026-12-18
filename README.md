@@ -557,7 +557,7 @@ Every tool also carries MCP annotations (since 0.31.0): a human-readable `title`
 | `get_due_cards` | Get next due card for review (supports `skip_images`/`skip_audio` for voice mode). Returns the rendered question only; the answer is omitted unless `include_answer=true` |
 | `cards_stats` | Bulk per-card scheduling stats for a deck (incl. subdecks): type/queue/interval/tags/dueToday, paginated. FSRS-independent, compact payload for analytics |
 | `present_card` | Get card content for review |
-| `rate_card` | Rate a card after review (Again/Hard/Good/Easy) |
+| `rate_card` | Rate a card after review (Again/Hard/Good/Easy); works on any card, wherever it sits in the study queue, except suspended or buried cards (unsuspend/unbury them first) |
 | `model_names` | List available note types |
 | `model_field_names` | Get field names and descriptions for a note type |
 | `model_styling` | Get CSS styling for a note type. `include_latex=true` also returns the LaTeX preamble (`latex_pre`, `latex_post`, `latex_svg`) |

@@ -460,14 +460,29 @@ def nested_deck_name(root: str, levels: int) -> str:
 
 def create_basic_card(uid: str, deck_name: str) -> int:
     """Create ``deck_name`` and one Basic note in it; return the note's card ID."""
-    call_tool("create_deck", {"deck_name": deck_name})
+    deck = call_tool("create_deck", {"deck_name": deck_name})
+    assert deck.get("isError") is not True, f"Setup failed (create_deck): {deck}"
     note_result = call_tool("add_note", {
         "deck_name": deck_name,
         "model_name": "Basic",
         "fields": {"Front": f"Q {uid}", "Back": f"A {uid}"},
     })
+    assert note_result.get("isError") is not True, f"Setup failed (add_note): {note_result}"
     notes_info = call_tool("notes_info", {"notes": [note_result["note_id"]]})
+    assert notes_info.get("isError") is not True, f"Setup failed (notes_info): {notes_info}"
     return notes_info["notes"][0]["cards"][0]
+
+
+def delete_notes_of_cards(card_ids: list[int]) -> None:
+    """Delete the notes behind ``card_ids``. For ``finally`` cleanup: never raises."""
+    try:
+        query = "cid:" + ",".join(str(c) for c in card_ids)
+        found = call_tool("find_notes", {"query": query})
+        note_ids = found.get("noteIds") or []
+        if note_ids:
+            call_tool("delete_notes", {"notes": note_ids, "confirmDeletion": True})
+    except Exception as e:
+        print(f"cleanup failed: could not delete notes of cards {card_ids}: {e}")
 
 
 def card_deck_name(card_id: int) -> str:

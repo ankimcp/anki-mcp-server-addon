@@ -15,11 +15,15 @@ Error Handling Strategy:
     background thread where FastMCP catches them and sets isError=True.
 """
 
-from typing import Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 from functools import wraps
 import logging
 
 from .queue_bridge import BridgeError
+
+if TYPE_CHECKING:  # annotations only: anki/aqt are never imported here at runtime
+    from anki.collection import Collection
+    from aqt.main import AnkiQt
 
 logger = logging.getLogger(__name__)
 
@@ -228,7 +232,7 @@ def _get_mw() -> Any:
 # Use this in tool functions that need mw but not necessarily col.
 # Raises HandlerError if Anki main window not available.
 # ------------------------------------------------------------------------------
-def get_mw() -> Any:
+def get_mw() -> "AnkiQt":
     """Get Anki main window with validation.
 
     Use this in handler functions that need the main window but not
@@ -252,7 +256,7 @@ def get_mw() -> Any:
 # Use this in tool functions instead of accessing mw.col directly.
 # Raises HandlerError with helpful hint if collection not available.
 # ------------------------------------------------------------------------------
-def get_col() -> Any:
+def get_col() -> "Collection":
     """Get Anki collection with validation.
 
     Use this in handler functions instead of accessing mw.col directly.

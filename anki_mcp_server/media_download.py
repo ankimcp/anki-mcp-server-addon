@@ -514,28 +514,43 @@ def _track_connections(
 _SWAP_ERRORS = (TypeError, AttributeError)
 
 
+class _Swappable(Protocol):
+    """A requests adapter or urllib3 pool manager whose public attributes are swapped.
+
+    Declared so the private Anki API canary knows ``obj`` below is not an Anki
+    object and does not check the names set on it (Anki 26.x's adapter is an
+    Anki subclass of requests' one, but only requests' attributes are set).
+    """
+
+
 class _AttributeSwaps:
     """Attribute assignments that can be undone as a whole."""
 
     def __init__(self) -> None:
-        self._undo: list[tuple[Any, str, bool, Any]] = []
+        self._undo: list[Callable[[], None]] = []
 
-    def set(self, obj: Any, name: str, value: Any) -> None:
+    def set(self, obj: _Swappable, name: str, value: Any) -> None:
         # Without an instance __dict__ (slots) the value lives in a slot:
         # undo must put the old value back, not delete the slot.
         instance_dict = getattr(obj, "__dict__", None)
         had_own = instance_dict is None or name in instance_dict
         old = getattr(obj, name, None)
         setattr(obj, name, value)
-        self._undo.append((obj, name, had_own, old))
+
+        # A closure keeps ``obj`` typed for the private Anki API canary; read
+        # back out of a tuple it would be an unknown, possibly Anki, object.
+        def restore() -> None:
+            if had_own:
+                setattr(obj, name, old)
+            else:
+                delattr(obj, name)
+
+        self._undo.append(restore)
 
     def undo(self) -> None:
-        for obj, name, had_own, old in reversed(self._undo):
+        for restore in reversed(self._undo):
             try:
-                if had_own:
-                    setattr(obj, name, old)
-                else:
-                    delattr(obj, name)
+                restore()
             except _SWAP_ERRORS:
                 pass
         self._undo.clear()

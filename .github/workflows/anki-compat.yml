@@ -70,12 +70,11 @@ jobs:
       fail-fast: false
       matrix:
         # Platforms where the #54-class bug actually manifests. macOS-arm64
-        # masks it (its vendored binary happened to match), so it's omitted;
-        # macOS-13 Intel is included as the x86_64 macOS canary.
+        # masks it (its vendored binary happened to match), so it's omitted.
         os:
-          - ubuntu-latest
+          # Pinned: the private API canary's apt list uses Ubuntu 24.04's `t64` package names.
+          - ubuntu-24.04
           - windows-latest
-          - macos-13
 
     runs-on: ${{ matrix.os }}
 
@@ -227,17 +226,51 @@ jobs:
             tests/unit/test_store_media_file_prefetch.py \
             tests/unit/test_tool_prefetch.py
 
+      # The private Anki API canary (tests/unit/test_private_anki_api.py) on
+      # the latest aqt: every private Anki API the add-on uses, found in its
+      # source, must exist there with compatible call signatures. Linux only,
+      # like the media tests (aqt is pure Python). It imports aqt, which needs
+      # Qt's shared libraries -- the runner image lacks some (libEGL among
+      # them), so this installs the set anki-compat-matrix.yml uses.
+      # ANKIMCP_TEST_REQUIRE_ANKI=1 turns "Anki not installed" into a failure
+      # instead of a skip. Runs even when the media tests failed, as long as
+      # their setup (pytest) succeeded; the media step extracted vendor/.
+      - name: Install Qt runtime libraries for the private Anki API canary
+        id: private_api_setup
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.media_test_setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            libglib2.0-0t64 libgl1 libegl1 libfontconfig1 libxkbcommon0 \
+            libdbus-1-3 libatomic1 libnss3 libxcomposite1 libxdamage1 \
+            libxfixes3 libxrender1 libxrandr2 libxtst6 libxi6 libasound2t64 \
+            libxkbfile1
+
+      - name: Private Anki API canary on the latest aqt
+        id: private_api
+        if: ${{ !cancelled() && steps.private_api_setup.outcome == 'success' }}
+        shell: bash
+        env:
+          ANKIMCP_TEST_REQUIRE_ANKI: "1"
+        run: |
+          "$VENV_PY" -m pytest -v -rsP \
+            tests/unit/test_private_anki_api.py \
+            tests/unit/test_private_anki_api_checker.py
+
       - name: Open issue on failure
-        # Only fire on a real failure of the import check or the media download
-        # tests (including their setup, without which they never run), and only
-        # from the scheduled run or a dispatch on the default branch — never
-        # from feature branch dispatches (which would spam issues during
-        # development).
+        # Only fire on a real failure of the import check, the media download
+        # tests or the private Anki API canary (including their setup, without
+        # which they never run), and only from the scheduled run or a dispatch
+        # on the default branch — never from feature branch dispatches (which
+        # would spam issues during development).
         if: >-
           failure() &&
           (steps.import_check.outcome == 'failure' ||
            steps.media_test_setup.outcome == 'failure' ||
-           steps.media_tests.outcome == 'failure') &&
+           steps.media_tests.outcome == 'failure' ||
+           steps.private_api_setup.outcome == 'failure' ||
+           steps.private_api.outcome == 'failure') &&
           (github.event_name == 'schedule' ||
            github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
         shell: bash
@@ -250,6 +283,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           IMPORT_CHECK_OUTCOME: ${{ steps.import_check.outcome }}
           MEDIA_TEST_SETUP_OUTCOME: ${{ steps.media_test_setup.outcome }}
+          MEDIA_TESTS_OUTCOME: ${{ steps.media_tests.outcome }}
+          PRIVATE_API_SETUP_OUTCOME: ${{ steps.private_api_setup.outcome }}
+          PRIVATE_API_OUTCOME: ${{ steps.private_api.outcome }}
         run: |
           if [ "$IMPORT_CHECK_OUTCOME" = "failure" ]; then
             TITLE="Anki compat: import chain broke under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
@@ -257,11 +293,22 @@ jobs:
             HINT="This may be an upstream host-side change (cf. the aqt 26.5b2 lazy-import regression, issue #54)."
           elif [ "$MEDIA_TEST_SETUP_OUTCOME" = "failure" ]; then
             TITLE="Anki compat: media download unit tests could not run (setup failed) under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
-            DETAIL="Installing the unit-test runner under this aqt release's pins failed, so the media download unit tests did not run."
+            DETAIL="Installing the unit-test runner under this aqt release's pins failed, so the media download unit tests and the private Anki API canary did not run."
             HINT=""
+          elif [ "$MEDIA_TESTS_OUTCOME" != "failure" ] && [ "$PRIVATE_API_SETUP_OUTCOME" = "failure" ]; then
+            TITLE="Anki compat: private Anki API canary could not run (setup failed) under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
+            DETAIL="Installing the Qt runtime libraries failed, so the private Anki API canary did not run."
+            HINT=""
+          elif [ "$MEDIA_TESTS_OUTCOME" != "failure" ] && [ "$PRIVATE_API_OUTCOME" = "failure" ]; then
+            TITLE="Anki compat: private Anki API used by the add-on is missing or changed in aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
+            DETAIL="The private Anki API canary failed under this aqt release: a private Anki API the add-on uses does not exist there, or a call to it no longer fits its signature."
+            HINT="The test output lists each use (file:line) and what this Anki lacks (see \"Private Anki API\" in CLAUDE.md)."
           else
             TITLE="Anki compat: media download unit tests failed under aqt ${AQT_RESOLVED:-unknown} on ${MATRIX_OS}"
             DETAIL="The media download unit tests failed under this aqt release."
+            if [ "$PRIVATE_API_SETUP_OUTCOME" = "failure" ] || [ "$PRIVATE_API_OUTCOME" = "failure" ]; then
+              DETAIL="$DETAIL The private Anki API canary failed too (or could not run)."
+            fi
             HINT="If TestTeardownHookGuard is red, the requests/urllib3 internals the URL download teardown relies on changed (see \"Media Security Boundary\" in CLAUDE.md)."
           fi
           BODY=$(printf '%s\n' \

@@ -12,8 +12,10 @@ review state, live in test_gui_review_session.py against a differently
 configured server -- see that file's docstring).
 
 gui_select_card has the analogous guard for the Card Browser window: it is
-tested here for the same reason (the Browser is never opened in this suite --
-no test calls gui_browse, and there is no other code path that opens it).
+tested here for the same reason (the Browser is never opened in the regular
+suite this file belongs to -- no test calls gui_browse there, and there is no
+other code path that opens it). The tests that do open the Browser live in
+test_gui_select_card_browser_open.py and run in the filtered suite (port 3142).
 """
 from __future__ import annotations
 
@@ -197,10 +199,11 @@ class TestGuiShowQuestionOutsideReview:
 class TestGuiSelectCardBrowserClosed:
     """gui_select_card when the Card Browser window is not open.
 
-    ASSUMPTION: nothing in this suite opens the Card Browser -- no test calls
-    gui_browse, and headless Anki opens no dialogs on its own. If a Browser test
-    is ever added, it must close the Browser again (or these tests must be moved
-    behind a fixture that asserts the Browser is closed), because an open Browser
+    ASSUMPTION: nothing in the regular suite (port 3141) opens the Card Browser --
+    no test calls gui_browse there, and headless Anki opens no dialogs on its
+    own. Tests that need an open Browser belong in
+    test_gui_select_card_browser_open.py, which runs only in the filtered suite
+    (port 3142), because no tool can close the Browser again and an open Browser
     flips these responses to browserOpen=True.
     """
 

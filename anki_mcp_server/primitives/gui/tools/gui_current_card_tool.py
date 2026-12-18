@@ -1,4 +1,4 @@
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 import logging
 
 from pydantic import Field
@@ -7,11 +7,14 @@ from ....tool_decorator import Tool
 from ....handler_wrappers import get_col
 from ...essential.tools._render_helpers import render_answer, render_question_with_style
 
+if TYPE_CHECKING:  # annotations only: aqt is never imported here at runtime
+    from aqt.reviewer import Reviewer
+
 
 logger = logging.getLogger(__name__)
 
 
-def _answer_buttons(col: Any, reviewer: Any, card: Any) -> tuple[list[int], list[str]]:
+def _answer_buttons(col: Any, reviewer: "Reviewer", card: Any) -> tuple[list[int], list[str]]:
     """Return (button eases, next-review labels) for the card on screen.
 
     Prefers the reviewer's own v3 scheduling states, which is what Anki itself
