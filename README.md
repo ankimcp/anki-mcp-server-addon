@@ -8,6 +8,8 @@
 
 An Anki addon that exposes your collection to AI assistants via the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/).
 
+**🎬 Video course: [AnkiMCP course: Anki with your AI, step by step](https://www.youtube.com/playlist?list=PLcyUFnUQF0t8)** (YouTube playlist)
+
 ## What is this?
 
 AnkiMCP Server runs a local MCP server inside Anki, allowing AI assistants like Claude to interact with your flashcard collection. This enables AI-powered study sessions, card creation, and collection management.
@@ -676,5 +678,6 @@ AGPL-3.0-or-later
 ## Links
 
 - [ankimcp.ai](https://ankimcp.ai) - Project homepage
+- [Video course](https://www.youtube.com/playlist?list=PLcyUFnUQF0t8) - AnkiMCP video tutorials on YouTube
 - [MCP Protocol](https://modelcontextprotocol.io/) - Model Context Protocol specification
 - [Anki Add-on Docs](https://addon-docs.ankiweb.net/) - Official Anki addon development documentation
