@@ -230,6 +230,7 @@ Edit via Anki's *Tools → Add-ons → AnkiMCP Server → Config*:
   "show_settings_menu_item": true,
   "show_toolbar_indicator": true,
   "show_sync_tooltip": true,
+  "defer_startup": false,
   "log_to_file": false
 }
 ```
@@ -297,6 +298,16 @@ When an AI client triggers a sync, the addon shows a brief, non-modal tooltip in
 ```json
 {
   "show_sync_tooltip": false
+}
+```
+
+### Deferred Server Startup
+
+By default the MCP server starts as soon as the profile opens. On slower machines, registering every tool and starting uvicorn can compete with Anki's first main-window render. Set `defer_startup` to `true` to wait 500 ms after the profile opens before starting the server, giving Anki time to finish rendering first. Configuration validation and warning collection still happen immediately, and warnings are shown after the server starts. Takes effect on the next profile open.
+
+```json
+{
+  "defer_startup": true
 }
 ```
 

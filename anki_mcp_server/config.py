@@ -124,6 +124,11 @@ class Config:
     # Set false to suppress these tooltips.
     show_sync_tooltip: bool = True
 
+    # Delay server startup until 500 ms after the profile opens, so Anki can
+    # finish rendering its main window before tools are registered and uvicorn
+    # starts. Off by default to preserve the historical immediate startup.
+    defer_startup: bool = False
+
     # Optional rotating file logging for diagnostics. When true, the addon
     # writes a log to user_files/ankimcp.log (rotating, ~1MB x 3 backups) and
     # records a startup diagnostics snapshot (versions + loaded-module

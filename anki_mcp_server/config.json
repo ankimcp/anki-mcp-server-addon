@@ -23,5 +23,6 @@
   "show_settings_menu_item": true,
   "show_toolbar_indicator": true,
   "show_sync_tooltip": true,
+  "defer_startup": false,
   "log_to_file": false
 }

@@ -294,6 +294,7 @@ from .tunnel.ui.settings_section import TunnelSettingsSection
 # Global instances
 _config_manager: Optional[ConfigManager] = None
 _connection_manager: Optional[ConnectionManager] = None
+_DEFERRED_START_DELAY_MS = 500
 
 
 def _show_startup_warnings(warnings: list[str]) -> None:
@@ -356,6 +357,31 @@ def _on_profile_opened() -> None:
 
     # Always start the background thread (needed for both HTTP and tunnel)
     valid, error = config.is_valid()
+    if valid and config.defer_startup:
+        manager = _connection_manager
+        profile = mw.pm.profile
+
+        def start() -> None:
+            # The profile may have closed, or another opened, before the timer.
+            if (
+                _connection_manager is not manager
+                or mw.pm.profile is not profile
+                or mw.col is None
+            ):
+                return
+            manager.start()
+            print("AnkiMCP Server: Started")
+            # The warning dialog is modal (exec()), so it is shown only after start()
+            # and from a later event-loop turn: a config warning must never hold the
+            # server back, and on a headless Anki nobody is there to dismiss it.
+            if warnings:
+                mw.progress.single_shot(
+                    0, lambda: _show_startup_warnings(warnings), False
+                )
+
+        mw.progress.single_shot(_DEFERRED_START_DELAY_MS, start, False)
+        return
+
     if valid:
         _connection_manager.start()
         print("AnkiMCP Server: Started")
